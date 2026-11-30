@@ -610,6 +610,51 @@ export class UsersService {
     ) {
       const emailOwner = await this.findOne(normalizedEmail);
       if (emailOwner && emailOwner.id !== existing.id) {
+        // If current account is a phone-authenticated shell account (@phone.vidyaloans.in)
+        // and the user supplies an email that belongs to an existing account, AUTO-MERGE:
+        // Update the real emailOwner account with the verified phone number and user details,
+        // and delete the temporary phone shell account.
+        if (String(existing.email || '').includes('@phone.vidyaloans.in')) {
+          console.log(`[UsersService.updateUserDetails] Auto-merging phone shell ${existing.id} into existing email account ${emailOwner.id} (${normalizedEmail})`);
+          const mergePayload: any = {
+            phoneNumber: finalPhone,
+            mobile: finalPhone,
+          };
+          if (firstName && firstName.trim().toLowerCase() !== 'student' && firstName.trim().toLowerCase() !== 'user') {
+            mergePayload.firstName = firstName.trim();
+          }
+          if (lastName && lastName.trim() !== '') {
+            mergePayload.lastName = lastName.trim();
+          }
+          if (finalDob) {
+            mergePayload.dateOfBirth = finalDob;
+          }
+          if (profileImage !== undefined) {
+            mergePayload.profileImage = profileImage;
+          }
+
+          const { data: mergedUser, error: mergeError } = await this.db
+            .from('User')
+            .update(mergePayload)
+            .eq('id', emailOwner.id)
+            .select()
+            .single();
+
+          if (mergeError) {
+            console.error('[UsersService.updateUserDetails] Merge error:', mergeError);
+            throw mergeError;
+          }
+
+          // Clean up the temporary shell account
+          try {
+            await this.db.from('User').delete().eq('id', existing.id);
+          } catch (delErr) {
+            console.warn('[UsersService.updateUserDetails] Non-fatal error deleting phone shell:', delErr);
+          }
+
+          return mergedUser;
+        }
+
         const ownerHasDetails = !!(
           emailOwner.firstName ||
           emailOwner.lastName ||
