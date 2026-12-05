@@ -88,7 +88,7 @@ export class KycService {
             const response = await this.openRouterService.chatWithVision(
                 prompt,
                 `data:${mimetype};base64,${base64}`,
-                'google/gemini-2.5-flash'
+                'google/gemini-3.1-flash-lite'
             );
             return response.toLowerCase().trim();
         } catch (error) {
@@ -144,7 +144,7 @@ export class KycService {
             const response = await this.openRouterService.chatWithVision(
                 prompt,
                 `data:${mimetype};base64,${base64}`,
-                'google/gemini-2.5-flash'
+                'google/gemini-3.1-flash-lite'
             );
 
             // 5. Parse and Validate Response

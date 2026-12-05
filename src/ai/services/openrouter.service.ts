@@ -4,107 +4,130 @@ import { Injectable } from '@nestjs/common';
 @Injectable()
 export class OpenRouterService {
     private readonly apiUrl = 'https://openrouter.ai/api/v1/chat/completions';
-    private readonly apiKey = process.env.OPENROUTER_API_KEY;
     private readonly REQUEST_TIMEOUT_MS = 15_000; // 15 seconds timeout for reliable responses
     private readonly searchCache = new Map<string, { data: any; timestamp: number }>();
-    
-    // Prioritize fast low-latency models first (gemini-2.5-flash / gpt-4o-mini)
+
+    private static readonly DEFAULT_MODEL = 'google/gemini-3.1-flash-lite';
+
+    // Prioritize fast low-latency live models first
     private readonly FALLBACK_MODELS = [
-        'google/gemini-2.5-flash',
+        'google/gemini-3.1-flash-lite',
         'openai/gpt-4o-mini',
-        'google/gemini-2.0-flash-lite-001',
-        'meta-llama/llama-3.1-8b-instruct:free',
+        'google/gemini-3.5-flash-lite',
+        'google/gemini-3-flash-preview',
         'openrouter/free',
     ];
-    
+
     private readonly VISION_FALLBACK_MODELS = [
-        'google/gemini-2.5-flash',
+        'google/gemini-3.1-flash-lite',
         'openai/gpt-4o-mini',
-        'google/gemini-2.0-flash-lite-001',
-        'openrouter/free',
+        'google/gemini-3.5-flash-lite',
+        'google/gemini-3-flash-preview',
+        'anthropic/claude-haiku-4.5',
     ];
+
+    private getApiKey(): string {
+        return (process.env.OPENROUTER_API_KEY || '').trim();
+    }
 
     /** Create an AbortSignal that auto-aborts after the configured timeout. */
     private createTimeoutSignal(): AbortSignal {
         return AbortSignal.timeout(this.REQUEST_TIMEOUT_MS);
     }
 
-    async chat(prompt: string, model: string = 'google/gemini-2.5-flash'): Promise<string> {
-        if (!this.apiKey || this.apiKey === 'your_openrouter_api_key_here') {
+    async chat(prompt: string, model: string = OpenRouterService.DEFAULT_MODEL): Promise<string> {
+        const apiKey = this.getApiKey();
+        if (!apiKey || apiKey === 'your_openrouter_api_key_here') {
             console.warn('OPENROUTER_API_KEY is not set. Using mock response or failing.');
             throw new Error('OPENROUTER_API_KEY is not configured in environment variables.');
         }
 
-        const requestBody: any = {
-            model: model,
-            messages: [
-                { role: 'user', content: prompt }
-            ],
-            max_tokens: 2048,
-        };
+        const modelsToTry = [model, ...this.FALLBACK_MODELS].filter((m, i, a) => a.indexOf(m) === i);
+        let lastError: any = null;
 
-        const maskedKey = this.apiKey ? `${this.apiKey.slice(0, 4)}...${this.apiKey.slice(-4)} (len ${this.apiKey.length})` : '[NOT SET]';
-        console.log('OpenRouter request:', {
-            url: this.apiUrl,
-            model: requestBody.model,
-            promptLength: prompt.length,
-            openRouterKey: maskedKey
-        });
+        for (const currentModel of modelsToTry) {
+            const requestBody: any = {
+                model: currentModel,
+                messages: [
+                    { role: 'user', content: prompt }
+                ],
+                max_tokens: 2048,
+            };
 
-        try {
-            const response = await fetch(this.apiUrl, {
-                method: 'POST',
-                headers: {
-                    'Authorization': `Bearer ${this.apiKey}`,
-                    'Content-Type': 'application/json',
-                    'HTTP-Referer': 'https://vidyaloan.com',
-                    'X-Title': 'VidyaLoan',
-                },
-                body: JSON.stringify(requestBody),
-                signal: this.createTimeoutSignal(),
+            const maskedKey = `${apiKey.slice(0, 4)}...${apiKey.slice(-4)} (len ${apiKey.length})`;
+            console.log('OpenRouter request:', {
+                url: this.apiUrl,
+                model: requestBody.model,
+                promptLength: prompt.length,
+                openRouterKey: maskedKey
             });
 
-            if (!response.ok) {
-                const errorBody = await response.text();
-                console.error('OpenRouter API error details:', {
-                    status: response.status,
-                    statusText: response.statusText,
-                    body: errorBody
+            try {
+                const response = await fetch(this.apiUrl, {
+                    method: 'POST',
+                    headers: {
+                        'Authorization': `Bearer ${apiKey}`,
+                        'Content-Type': 'application/json',
+                        'HTTP-Referer': 'https://vidyaloan.com',
+                        'X-Title': 'VidyaLoan',
+                    },
+                    body: JSON.stringify(requestBody),
+                    signal: this.createTimeoutSignal(),
                 });
-                throw new Error(`OpenRouter API error: ${response.statusText} - ${errorBody}`);
-            }
 
-            const data = await response.json();
-            return data.choices?.[0]?.message?.content || '';
-        } catch (error: any) {
-            console.error('OpenRouter request failed:', error?.message || error);
-            // Handle timeout errors
-            if (error?.name === 'TimeoutError' || error?.name === 'AbortError' || error?.message?.includes('timed out')) {
-                console.warn('OpenRouter request timed out after', this.REQUEST_TIMEOUT_MS, 'ms');
-                if (prompt.includes('universities')) {
-                    return JSON.stringify({ universities: [] });
+                if (!response.ok) {
+                    const errorBody = await response.text();
+                    console.error('OpenRouter API error details:', {
+                        model: currentModel,
+                        status: response.status,
+                        statusText: response.statusText,
+                        body: errorBody
+                    });
+                    lastError = new Error(`OpenRouter API error (${currentModel}): ${response.status} ${response.statusText} - ${errorBody}`);
+                    if (response.status === 404 || response.status === 429 || response.status >= 500) {
+                        continue;
+                    }
+                    throw lastError;
                 }
-                return "Our AI assistant is temporarily busy. Please try again in a few minutes.";
-            }
-            if (error?.message?.includes('429') || error?.message?.includes('rate_limit')) {
-                console.warn('Rate limit hit. Returning mock response for stability.');
-                if (prompt.includes('universities')) {
-                    return JSON.stringify([{
-                        name: "Stanford University (Mock)", loc: "California, USA", slug: "stanford",
-                        rank: 3, accept: 4, tuition: 55000, country: "USA", description: "A top research university."
-                    }]);
+
+                const data = await response.json();
+                const content = data.choices?.[0]?.message?.content || '';
+                if (content) return content;
+            } catch (error: any) {
+                console.error(`OpenRouter request failed (${currentModel}):`, error?.message || error);
+                lastError = error;
+                if (error?.name === 'TimeoutError' || error?.name === 'AbortError' || error?.message?.includes('timed out')) {
+                    continue;
                 }
-                return "Our AI assistant is temporarily busy due to high demand. Please try again in a few minutes.";
             }
-            throw error;
         }
+
+        if (lastError?.name === 'TimeoutError' || lastError?.name === 'AbortError' || lastError?.message?.includes('timed out')) {
+            console.warn('OpenRouter request timed out after', this.REQUEST_TIMEOUT_MS, 'ms');
+            if (prompt.includes('universities')) {
+                return JSON.stringify({ universities: [] });
+            }
+            return "Our AI assistant is temporarily busy. Please try again in a few minutes.";
+        }
+        if (lastError?.message?.includes('429') || lastError?.message?.includes('rate_limit')) {
+            console.warn('Rate limit hit. Returning mock response for stability.');
+            if (prompt.includes('universities')) {
+                return JSON.stringify([{
+                    name: "Stanford University (Mock)", loc: "California, USA", slug: "stanford",
+                    rank: 3, accept: 4, tuition: 55000, country: "USA", description: "A top research university."
+                }]);
+            }
+            return "Our AI assistant is temporarily busy due to high demand. Please try again in a few minutes.";
+        }
+        throw lastError || new Error('OpenRouter chat failed.');
     }
 
     async chatWithMessages(
         messages: { role: string; content: string }[],
-        model: string = 'google/gemini-2.5-flash',
+        model: string = OpenRouterService.DEFAULT_MODEL,
     ): Promise<string> {
-        if (!this.apiKey || this.apiKey === 'your_openrouter_api_key_here') {
+        const apiKey = this.getApiKey();
+        if (!apiKey || apiKey === 'your_openrouter_api_key_here') {
             throw new Error('OPENROUTER_API_KEY is not configured in environment variables.');
         }
 
@@ -115,7 +138,7 @@ export class OpenRouterService {
                 const response = await fetch(this.apiUrl, {
                     method: 'POST',
                     headers: {
-                        'Authorization': `Bearer ${this.apiKey}`,
+                        'Authorization': `Bearer ${apiKey}`,
                         'Content-Type': 'application/json',
                         'HTTP-Referer': 'https://vidyaloan.com',
                         'X-Title': 'VidyaLoan',
@@ -141,9 +164,10 @@ export class OpenRouterService {
         return "I am here to help you with education loans, interest rates, document checklists, and university options. How can I assist you today?";
     }
 
-    async getJson<T>(prompt: string, model: string = 'google/gemini-2.5-flash'): Promise<T> {
+    async getJson<T>(prompt: string, model: string = OpenRouterService.DEFAULT_MODEL): Promise<T> {
         const jsonPrompt = `${prompt}\n\nIMPORTANT: Respond ONLY with valid JSON. Do not include markdown formatting.`;
-        if (!this.apiKey || this.apiKey === 'your_openrouter_api_key_here') throw new Error('OPENROUTER_API_KEY is not configured');
+        const apiKey = this.getApiKey();
+        if (!apiKey || apiKey === 'your_openrouter_api_key_here') throw new Error('OPENROUTER_API_KEY is not configured');
 
         // Build list of models to try
         const modelsToTry = [model, ...this.FALLBACK_MODELS].filter((m, i, a) => a.indexOf(m) === i); // Remove duplicates
@@ -154,7 +178,7 @@ export class OpenRouterService {
                 const response = await fetch(this.apiUrl, {
                     method: 'POST',
                     headers: {
-                        'Authorization': `Bearer ${this.apiKey}`,
+                        'Authorization': `Bearer ${apiKey}`,
                         'Content-Type': 'application/json',
                         'HTTP-Referer': 'https://vidyaloan.com',
                         'X-Title': 'VidyaLoan',
@@ -174,9 +198,9 @@ export class OpenRouterService {
                     content = data.choices?.[0]?.message?.content || '';
                 } else {
                     const errorBody = await response.text();
-                    if (response.status === 404 && (errorBody.includes('No endpoints found') || errorBody.includes('does not exist'))) {
-                        console.warn(`Model ${currentModel} not found (404). Trying fallback model...`);
-                        lastError = new Error(`Model not found: ${currentModel}`);
+                    if (response.status === 404) {
+                        console.warn(`Model ${currentModel} unavailable (404). Trying fallback model...`);
+                        lastError = new Error(`Model unavailable: ${currentModel}`);
                         continue; // Try next model
                     } else if (response.status === 400) {
                         console.warn(`Model ${currentModel}: Native JSON mode failed (400). Retrying with standard mode...`);
@@ -346,8 +370,9 @@ export class OpenRouterService {
         return list;
     }
 
-    async chatWithVision(prompt: string, imageUrl: string, model: string = 'google/gemini-2.5-flash'): Promise<string> {
-        if (!this.apiKey || this.apiKey === 'your_openrouter_api_key_here') {
+    async chatWithVision(prompt: string, imageUrl: string, model: string = OpenRouterService.DEFAULT_MODEL): Promise<string> {
+        const apiKey = this.getApiKey();
+        if (!apiKey || apiKey === 'your_openrouter_api_key_here') {
             throw new Error('OPENROUTER_API_KEY is not configured');
         }
 
@@ -388,7 +413,7 @@ export class OpenRouterService {
                 const response = await fetch(this.apiUrl, {
                     method: 'POST',
                     headers: {
-                        'Authorization': `Bearer ${this.apiKey}`,
+                        'Authorization': `Bearer ${apiKey}`,
                         'Content-Type': 'application/json',
                         'HTTP-Referer': 'https://vidyaloan.com',
                         'X-Title': 'VidyaLoan',
@@ -399,9 +424,9 @@ export class OpenRouterService {
 
                 if (!response.ok) {
                     const errorBody = await response.text();
-                    if (response.status === 404 && (errorBody.includes('No endpoints found') || errorBody.includes('does not exist'))) {
-                        console.warn(`[OpenRouter Vision] Model ${currentModel} not found (404). Trying next model...`);
-                        lastError = new Error(`Model not found: ${currentModel}`);
+                    if (response.status === 404) {
+                        console.warn(`[OpenRouter Vision] Model ${currentModel} unavailable (404). Trying next model...`);
+                        lastError = new Error(`Model unavailable: ${currentModel}`);
                         continue;
                     }
                     throw new Error(`OpenRouter Vision API error: ${response.status} - ${errorBody}`);
