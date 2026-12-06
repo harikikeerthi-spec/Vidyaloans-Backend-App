@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException, BadRequestException, HttpException, HttpStatus } from '@nestjs/common';
+import { Injectable, NotFoundException, BadRequestException, ForbiddenException, HttpException, HttpStatus } from '@nestjs/common';
 import { SupabaseService } from '../supabase/supabase.service';
 import { OpenRouterService } from '../ai/services/openrouter.service';
 
@@ -1357,7 +1357,7 @@ Analyze the post. Respond ONLY with a JSON object in the following format:
     }
   }
 
-  async getDirectMessages(conversationId: string, userId?: string, userEmail?: string) {
+  async getDirectMessages(conversationId: string, userId?: string, userEmail?: string, peerId?: string, peerEmail?: string) {
     const normUser = this.normalizeUserKey(userId);
     const normEmail = this.normalizeUserKey(userEmail);
     const userKeys = [userId, userEmail, normUser, normEmail].filter((k): k is string => Boolean(k && k.length > 0));
@@ -1366,6 +1366,15 @@ Analyze the post. Respond ONLY with a JSON object in the following format:
     const parts = clean.split('__');
     const p0 = parts[0] || '';
     const p1 = parts[1] || '';
+
+    const peerCandidates: string[] = [peerId, peerEmail].filter((k): k is string => Boolean(k && k.trim().length > 0));
+    if (peerCandidates.length === 0 && p0 && p1 && userKeys.length > 0) {
+      const p0IsMe = userKeys.some(k => this.isSameUser(p0, k));
+      peerCandidates.push(p0IsMe ? p1 : p0);
+    }
+    const blockStatus = (userKeys.length > 0 && peerCandidates.length > 0)
+      ? await this.getBlockStatusBetween([userId, userEmail], peerCandidates)
+      : { blockedByA: false, blockedByB: false, isBlocked: false };
 
     // Collect in-memory messages from this conversationId and ANY matching alias keys
     const memMsgsList: any[] = [];
@@ -1454,7 +1463,13 @@ Analyze the post. Respond ONLY with a JSON object in the following format:
       }
 
       uniqueFormatted.sort((a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime());
-      return { success: true, data: uniqueFormatted };
+      return {
+        success: true,
+        data: uniqueFormatted,
+        blockedByMe: blockStatus.blockedByA,
+        blockedByPeer: blockStatus.blockedByB,
+        isBlocked: blockStatus.isBlocked,
+      };
     } catch (e) {
       console.error('[CommunityService] getDirectMessages fallback to memory:', e);
       const formatted = memMsgsList.map((m: any) => {
@@ -1470,11 +1485,36 @@ Analyze the post. Respond ONLY with a JSON object in the following format:
         };
       });
       formatted.sort((a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime());
-      return { success: true, data: formatted };
+      return {
+        success: true,
+        data: formatted,
+        blockedByMe: blockStatus.blockedByA,
+        blockedByPeer: blockStatus.blockedByB,
+        isBlocked: blockStatus.isBlocked,
+      };
     }
   }
 
   async sendDirectMessage(senderId: string, data: { id?: string; senderEmail?: string; senderName?: string; peerId: string; peerEmail?: string; peerName?: string; peerRole?: string; avatarLetter?: string; colorValue?: number; text: string }) {
+    const blockStatus = await this.getBlockStatusBetween(
+      [senderId, data.senderEmail],
+      [data.peerId, data.peerEmail],
+    );
+    if (blockStatus.blockedByA) {
+      throw new ForbiddenException({
+        success: false,
+        code: 'YOU_BLOCKED_USER',
+        message: 'You blocked this contact. Unblock them to send messages.',
+      });
+    }
+    if (blockStatus.blockedByB) {
+      throw new ForbiddenException({
+        success: false,
+        code: 'BLOCKED_BY_USER',
+        message: 'You can no longer message this user because they have blocked you.',
+      });
+    }
+
     const normSender = this.normalizeUserKey(data.senderEmail || senderId);
     const normPeer = this.normalizeUserKey(data.peerEmail || data.peerId);
     const p1 = normSender < normPeer ? normSender : normPeer;
@@ -2538,28 +2578,173 @@ Analyze the post. Respond ONLY with a JSON object in the following format:
     };
   }
 
-  async blockUser(userId: string, blockedUserId: string) {
+  private async expandUserIdentifiers(identifiers: Array<string | undefined | null>): Promise<Set<string>> {
+    const result = new Set<string>();
+    const rawEmails: string[] = [];
+    const rawIds: string[] = [];
+
+    const addAlias = (val?: string | null) => {
+      if (!val || typeof val !== 'string') return;
+      const clean = val.toLowerCase().trim();
+      if (!clean || clean === 'user_me' || clean === 'guest') return;
+      result.add(clean);
+      const norm = this.normalizeUserKey(clean);
+      if (norm && norm.length > 0 && norm !== 'me' && norm !== 'guest') {
+        result.add(norm);
+      }
+    };
+
+    for (const id of identifiers) {
+      if (!id || typeof id !== 'string') continue;
+      const trimmed = id.trim();
+      const lower = trimmed.toLowerCase();
+      if (!lower || lower === 'user_me' || lower === 'guest') continue;
+      addAlias(trimmed);
+      if (lower.includes('@')) {
+        rawEmails.push(lower);
+      } else {
+        rawIds.push(trimmed);
+      }
+    }
+
+    try {
+      if (rawEmails.length > 0) {
+        const { data } = await this.db
+          .from('User')
+          .select('id, email, phone')
+          .in('email', rawEmails);
+        if (data && Array.isArray(data)) {
+          for (const row of data) {
+            addAlias(row.id);
+            addAlias(row.email);
+            addAlias(row.phone);
+          }
+        }
+      }
+      if (rawIds.length > 0) {
+        const { data } = await this.db
+          .from('User')
+          .select('id, email, phone')
+          .in('id', rawIds);
+        if (data && Array.isArray(data)) {
+          for (const row of data) {
+            addAlias(row.id);
+            addAlias(row.email);
+            addAlias(row.phone);
+          }
+        }
+      }
+    } catch (_) {}
+
+    return result;
+  }
+
+  private async collectAllBlockedTargetsForSet(aliasSet: Set<string>): Promise<Set<string>> {
+    const targets = new Set<string>();
+    if (aliasSet.size === 0) return targets;
+
+    const addTarget = (val?: string | null) => {
+      if (!val || typeof val !== 'string') return;
+      const clean = val.toLowerCase().trim();
+      if (!clean) return;
+      targets.add(clean);
+      const norm = this.normalizeUserKey(clean);
+      if (norm) targets.add(norm);
+    };
+
+    CommunityService.blockedUsersMap.forEach((blockedSet, blockerKey) => {
+      const cleanKey = blockerKey.toLowerCase().trim();
+      const normKey = this.normalizeUserKey(cleanKey);
+      if (aliasSet.has(cleanKey) || (normKey && aliasSet.has(normKey))) {
+        blockedSet.forEach(t => addTarget(t));
+      }
+    });
+
+    try {
+      const { data } = await this.db
+        .from('BlockedUser')
+        .select('userId, blockedUserId');
+      if (data && Array.isArray(data)) {
+        for (const row of data) {
+          const rUser = (row.userId || '').toLowerCase().trim();
+          const rNorm = this.normalizeUserKey(rUser);
+          if (aliasSet.has(rUser) || (rNorm && aliasSet.has(rNorm))) {
+            addTarget(row.blockedUserId);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[CommunityService] DB collectAllBlockedTargetsForSet failed:', err);
+    }
+
+    return targets;
+  }
+
+  async getBlockStatusBetween(
+    userAKeys: Array<string | undefined | null>,
+    userBKeys: Array<string | undefined | null>,
+  ): Promise<{ blockedByA: boolean; blockedByB: boolean; isBlocked: boolean }> {
+    const aliasesA = await this.expandUserIdentifiers(userAKeys);
+    const aliasesB = await this.expandUserIdentifiers(userBKeys);
+    if (aliasesA.size === 0 || aliasesB.size === 0) {
+      return { blockedByA: false, blockedByB: false, isBlocked: false };
+    }
+
+    const targetsOfA = await this.collectAllBlockedTargetsForSet(aliasesA);
+    const targetsOfB = await this.collectAllBlockedTargetsForSet(aliasesB);
+
+    const blockedByA = Array.from(aliasesB).some(b => targetsOfA.has(b));
+    const blockedByB = Array.from(aliasesA).some(a => targetsOfB.has(a));
+    return {
+      blockedByA,
+      blockedByB,
+      isBlocked: blockedByA || blockedByB,
+    };
+  }
+
+  async blockUser(
+    userId: string,
+    blockedUserId: string,
+    extra?: { userEmail?: string; blockedUserEmail?: string },
+  ) {
     const cleanUserId = typeof userId === 'string' ? userId.toLowerCase().trim() : '';
     const cleanBlockedId = typeof blockedUserId === 'string' ? blockedUserId.toLowerCase().trim() : '';
     if (!cleanUserId || !cleanBlockedId) {
       throw new BadRequestException('Both userId and blockedUserId are required');
     }
 
-    if (!CommunityService.blockedUsersMap.has(cleanUserId)) {
-      CommunityService.blockedUsersMap.set(cleanUserId, new Set());
+    const blockerKeys = Array.from(
+      new Set(
+        [cleanUserId, extra?.userEmail?.toLowerCase().trim()]
+          .filter((v): v is string => Boolean(v && v.length > 0 && v !== 'user_me' && v !== 'guest')),
+      ),
+    );
+    const targetKeys = Array.from(
+      new Set(
+        [cleanBlockedId, extra?.blockedUserEmail?.toLowerCase().trim()]
+          .filter((v): v is string => Boolean(v && v.length > 0)),
+      ),
+    );
+
+    const rowsToUpsert: any[] = [];
+    for (const bKey of blockerKeys.length > 0 ? blockerKeys : [cleanUserId]) {
+      if (!CommunityService.blockedUsersMap.has(bKey)) {
+        CommunityService.blockedUsersMap.set(bKey, new Set());
+      }
+      for (const tKey of targetKeys) {
+        CommunityService.blockedUsersMap.get(bKey)!.add(tKey);
+        const blockId = `blk_${bKey}_${tKey}`.replace(/[^a-zA-Z0-9_]/g, '_');
+        rowsToUpsert.push({
+          id: blockId,
+          userId: bKey,
+          blockedUserId: tKey,
+          createdAt: new Date().toISOString(),
+        });
+      }
     }
-    CommunityService.blockedUsersMap.get(cleanUserId)!.add(cleanBlockedId);
 
     try {
-      const blockId = `blk_${cleanUserId}_${cleanBlockedId}`.replace(/[^a-zA-Z0-9_]/g, '_');
-      await this.db.from('BlockedUser').upsert([
-        {
-          id: blockId,
-          userId: cleanUserId,
-          blockedUserId: cleanBlockedId,
-          createdAt: new Date().toISOString(),
-        }
-      ], { onConflict: 'userId,blockedUserId' });
+      await this.db.from('BlockedUser').upsert(rowsToUpsert, { onConflict: 'userId,blockedUserId' });
     } catch (err) {
       console.warn('[CommunityService] DB upsert BlockedUser fallback to memory:', err);
     }
@@ -2567,39 +2752,67 @@ Analyze the post. Respond ONLY with a JSON object in the following format:
     return { success: true, message: 'User blocked successfully' };
   }
 
-  async unblockUser(userId: string, blockedUserId: string) {
+  async unblockUser(
+    userId: string,
+    blockedUserId: string,
+    extra?: { userEmail?: string; blockedUserEmail?: string },
+  ) {
     const cleanUserId = typeof userId === 'string' ? userId.toLowerCase().trim() : '';
     const cleanBlockedId = typeof blockedUserId === 'string' ? blockedUserId.toLowerCase().trim() : '';
     if (!cleanUserId || !cleanBlockedId) {
       throw new BadRequestException('Both userId and blockedUserId are required');
     }
 
-    if (CommunityService.blockedUsersMap.has(cleanUserId)) {
-      CommunityService.blockedUsersMap.get(cleanUserId)!.delete(cleanBlockedId);
-    }
+    const blockerAliases = await this.expandUserIdentifiers([cleanUserId, extra?.userEmail]);
+    blockerAliases.add(cleanUserId);
+    const targetAliases = await this.expandUserIdentifiers([cleanBlockedId, extra?.blockedUserEmail]);
+    targetAliases.add(cleanBlockedId);
+
+    CommunityService.blockedUsersMap.forEach((blockedSet, blockerKey) => {
+      const cleanKey = blockerKey.toLowerCase().trim();
+      const normKey = this.normalizeUserKey(cleanKey);
+      if (blockerAliases.has(cleanKey) || (normKey && blockerAliases.has(normKey))) {
+        for (const existingTarget of Array.from(blockedSet)) {
+          const cleanT = existingTarget.toLowerCase().trim();
+          const normT = this.normalizeUserKey(cleanT);
+          if (targetAliases.has(cleanT) || (normT && targetAliases.has(normT))) {
+            blockedSet.delete(existingTarget);
+          }
+        }
+      }
+    });
 
     try {
       await this.db
         .from('BlockedUser')
         .delete()
-        .eq('userId', cleanUserId)
-        .eq('blockedUserId', cleanBlockedId);
+        .in('userId', Array.from(blockerAliases))
+        .in('blockedUserId', Array.from(targetAliases));
     } catch (_) {}
 
     return { success: true, message: 'User unblocked successfully' };
   }
 
-  async getBlockedUsers(userId: string): Promise<string[]> {
-    if (!userId) return [];
-    const cleanUserId = userId.toLowerCase().trim();
-    const inMem = CommunityService.blockedUsersMap.get(cleanUserId);
-    const result = new Set<string>(inMem ? Array.from(inMem) : []);
+  async getBlockedUsers(userId: string, userEmail?: string): Promise<string[]> {
+    if (!userId && !userEmail) return [];
+    const aliases = await this.expandUserIdentifiers([userId, userEmail]);
+    if (userId) aliases.add(userId.toLowerCase().trim());
+    if (userEmail) aliases.add(userEmail.toLowerCase().trim());
+
+    const result = new Set<string>();
+    CommunityService.blockedUsersMap.forEach((blockedSet, blockerKey) => {
+      const cleanKey = blockerKey.toLowerCase().trim();
+      const normKey = this.normalizeUserKey(cleanKey);
+      if (aliases.has(cleanKey) || (normKey && aliases.has(normKey))) {
+        blockedSet.forEach(t => result.add(t.toLowerCase().trim()));
+      }
+    });
 
     try {
       const { data } = await this.db
         .from('BlockedUser')
-        .select('blockedUserId')
-        .eq('userId', cleanUserId);
+        .select('userId, blockedUserId')
+        .in('userId', Array.from(aliases));
       if (data && data.length > 0) {
         data.forEach((row: any) => {
           if (row.blockedUserId) {

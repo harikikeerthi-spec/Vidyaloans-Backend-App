@@ -1061,6 +1061,8 @@ export class CommunityController {
         @Param('conversationId') conversationId: string,
         @Query('userId') userId?: string,
         @Query('email') email?: string,
+        @Query('peerId') peerId?: string,
+        @Query('peerEmail') peerEmail?: string,
         @Request() req?: any,
     ) {
         let userEmail = email;
@@ -1071,7 +1073,7 @@ export class CommunityController {
                 if (decoded?.email && !userEmail) userEmail = decoded.email;
             }
         } catch (_) {}
-        return this.communityService.getDirectMessages(conversationId, userId, userEmail);
+        return this.communityService.getDirectMessages(conversationId, userId, userEmail, peerId, peerEmail);
     }
 
     /**
@@ -1314,17 +1316,54 @@ export class CommunityController {
 
     @Post('block')
     async blockUser(@Body() body: any) {
-        return this.communityService.blockUser(body?.userId, body?.blockedUserId);
+        return this.communityService.blockUser(body?.userId, body?.blockedUserId, {
+            userEmail: body?.userEmail,
+            blockedUserEmail: body?.blockedUserEmail,
+        });
     }
 
     @Post('unblock')
     async unblockUser(@Body() body: any) {
-        return this.communityService.unblockUser(body?.userId, body?.blockedUserId);
+        return this.communityService.unblockUser(body?.userId, body?.blockedUserId, {
+            userEmail: body?.userEmail,
+            blockedUserEmail: body?.blockedUserEmail,
+        });
+    }
+
+    @Get('block-status')
+    async getBlockStatus(
+        @Query('userId') userId?: string,
+        @Query('userEmail') userEmail?: string,
+        @Query('peerId') peerId?: string,
+        @Query('peerEmail') peerEmail?: string,
+        @Request() req?: any,
+    ) {
+        let resolvedEmail = userEmail;
+        try {
+            if (req?.headers?.authorization && !resolvedEmail) {
+                const token = req.headers.authorization.split(' ')[1];
+                const decoded = this.jwtService.decode(token) as any;
+                if (decoded?.email) resolvedEmail = decoded.email;
+            }
+        } catch (_) {}
+        const status = await this.communityService.getBlockStatusBetween(
+            [userId, resolvedEmail],
+            [peerId, peerEmail],
+        );
+        return {
+            success: true,
+            blockedByMe: status.blockedByA,
+            blockedByPeer: status.blockedByB,
+            isBlocked: status.isBlocked,
+        };
     }
 
     @Get('blocked/:userId')
-    async getBlockedUsers(@Param('userId') userId: string) {
-        return this.communityService.getBlockedUsers(userId);
+    async getBlockedUsers(
+        @Param('userId') userId: string,
+        @Query('email') email?: string,
+    ) {
+        return this.communityService.getBlockedUsers(userId, email);
     }
 }
 
