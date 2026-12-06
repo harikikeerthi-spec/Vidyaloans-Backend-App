@@ -96,43 +96,40 @@ export class AiController {
       data.study,
     );
 
-    try {
-      await this.eligibilityService.saveLog({
-        age: Number(data.age) || 0,
-        credit: Number(data.credit) || 0,
-        income: Number(data.income) || 0,
-        loan: Number(data.loan) || 0,
-        employment: String(data.employment || 'unknown'),
-        study: String(data.study || 'unknown'),
-        coApplicant: String(data.coApplicant || 'no'),
-        collateral: String(data.collateral || 'no'),
-        score: eligibilityResult.score,
-        status: eligibilityResult.status,
-        rateRange: eligibilityResult.rateRange,
-        coverage: eligibilityResult.coverage,
-        recommendations: loanRecommendations,
-        userId: data.userId || null,
-      });
-    } catch (e) {
+    // Save log and send email asynchronously so the response never stalls on DB/SMTP
+    void this.eligibilityService.saveLog({
+      age: Number(data.age) || 0,
+      credit: Number(data.credit) || 0,
+      income: Number(data.income) || 0,
+      loan: Number(data.loan) || 0,
+      employment: String(data.employment || 'unknown'),
+      study: String(data.study || 'unknown'),
+      coApplicant: String(data.coApplicant || 'no'),
+      collateral: String(data.collateral || 'no'),
+      score: eligibilityResult.score,
+      status: eligibilityResult.status,
+      rateRange: eligibilityResult.rateRange,
+      coverage: eligibilityResult.coverage,
+      recommendations: loanRecommendations,
+      userId: data.userId || null,
+    }).catch((e) => {
       console.error('Failed to save loan eligibility record:', e);
-    }
+    });
 
-    const user = await this.resolveUser(req, data);
-    if (user) {
-      try {
-        const emailHtml = this.buildEligibilityHtml(eligibilityResult, loanRecommendations);
-        const textSummary = `Your VidyaLoan Eligibility score is ${eligibilityResult.score}/100. Status: ${eligibilityResult.status}. Recommended interest range: ${eligibilityResult.rateRange}.`;
-        await this.emailService.sendAiToolResultEmail(
-          user.email,
-          user.name,
-          'Loan Eligibility Checker',
-          emailHtml,
-          textSummary
-        );
-      } catch (err) {
-        console.error('Failed to send eligibility result email:', err);
-      }
-    }
+    void this.resolveUser(req, data).then((user) => {
+      if (!user) return;
+      const emailHtml = this.buildEligibilityHtml(eligibilityResult, loanRecommendations);
+      const textSummary = `Your VidyaLoan Eligibility score is ${eligibilityResult.score}/100. Status: ${eligibilityResult.status}. Recommended interest range: ${eligibilityResult.rateRange}.`;
+      return this.emailService.sendAiToolResultEmail(
+        user.email,
+        user.name,
+        'Loan Eligibility Checker',
+        emailHtml,
+        textSummary
+      );
+    }).catch((err) => {
+      console.error('Failed to send eligibility result email:', err);
+    });
 
     return {
       success: true,
@@ -666,22 +663,20 @@ Return ONLY JSON:
   ) {
     const result: any = await this.admitPredictorService.predict(body);
 
-    const user = await this.resolveUser(req, body);
-    if (user) {
-      try {
-        const emailHtml = this.buildPredictAdmissionHtml(result);
-        const textSummary = `Your admission probability for ${result.university} is predicted to be ${result.probability}%.`;
-        await this.emailService.sendAiToolResultEmail(
-          user.email,
-          user.name,
-          'Admit Predictor',
-          emailHtml,
-          textSummary
-        );
-      } catch (err) {
-        console.error('Failed to send admission prediction result email:', err);
-      }
-    }
+    void this.resolveUser(req, body).then((user) => {
+      if (!user) return;
+      const emailHtml = this.buildPredictAdmissionHtml(result);
+      const textSummary = `Your admission probability for ${result.university} is predicted to be ${result.probability}%.`;
+      return this.emailService.sendAiToolResultEmail(
+        user.email,
+        user.name,
+        'Admit Predictor',
+        emailHtml,
+        textSummary
+      );
+    }).catch((err) => {
+      console.error('Failed to send admission prediction result email:', err);
+    });
 
     return {
       success: true,
