@@ -2456,23 +2456,35 @@ Analyze the post. Respond ONLY with a JSON object in the following format:
   private static blockedUsersMap: Map<string, Set<string>> = new Map();
 
   async submitReport(data: {
-    contentId: string;
-    contentType: string;
+    contentId?: string;
+    contentType?: string;
     reportedUserId?: string;
     reportedUserEmail?: string;
-    reason: string;
+    reason?: string;
     note?: string;
     reporterEmail?: string;
   }) {
+    const contentId = typeof data?.contentId === 'string' ? data.contentId.trim() : '';
+    const contentType = typeof data?.contentType === 'string' ? data.contentType.trim().toUpperCase() : '';
+    const reason = typeof data?.reason === 'string' ? data.reason.trim() : '';
+
+    const missing: string[] = [];
+    if (!contentId) missing.push('contentId');
+    if (!contentType) missing.push('contentType');
+    if (!reason) missing.push('reason');
+    if (missing.length > 0) {
+      throw new BadRequestException(`Missing required field(s): ${missing.join(', ')}`);
+    }
+
     const reportItem = {
       id: `rep_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-      contentId: data.contentId || '',
-      contentType: (data.contentType || 'POST').toUpperCase(),
-      reportedUserId: data.reportedUserId || '',
-      reportedUserEmail: data.reportedUserEmail || '',
-      reason: data.reason || 'Inappropriate content',
-      note: data.note || '',
-      reporterEmail: data.reporterEmail || '',
+      contentId,
+      contentType,
+      reportedUserId: typeof data?.reportedUserId === 'string' ? data.reportedUserId.trim() : '',
+      reportedUserEmail: typeof data?.reportedUserEmail === 'string' ? data.reportedUserEmail.trim() : '',
+      reason,
+      note: typeof data?.note === 'string' ? data.note.trim() : '',
+      reporterEmail: typeof data?.reporterEmail === 'string' ? data.reporterEmail.trim() : '',
       status: 'PENDING',
       actionTaken: null,
       reviewedBy: null,
@@ -2527,11 +2539,11 @@ Analyze the post. Respond ONLY with a JSON object in the following format:
   }
 
   async blockUser(userId: string, blockedUserId: string) {
-    if (!userId || !blockedUserId) {
-      return { success: false, message: 'Both userId and blockedUserId are required' };
+    const cleanUserId = typeof userId === 'string' ? userId.toLowerCase().trim() : '';
+    const cleanBlockedId = typeof blockedUserId === 'string' ? blockedUserId.toLowerCase().trim() : '';
+    if (!cleanUserId || !cleanBlockedId) {
+      throw new BadRequestException('Both userId and blockedUserId are required');
     }
-    const cleanUserId = userId.toLowerCase().trim();
-    const cleanBlockedId = blockedUserId.toLowerCase().trim();
 
     if (!CommunityService.blockedUsersMap.has(cleanUserId)) {
       CommunityService.blockedUsersMap.set(cleanUserId, new Set());
@@ -2556,11 +2568,11 @@ Analyze the post. Respond ONLY with a JSON object in the following format:
   }
 
   async unblockUser(userId: string, blockedUserId: string) {
-    if (!userId || !blockedUserId) {
-      return { success: false, message: 'Both userId and blockedUserId are required' };
+    const cleanUserId = typeof userId === 'string' ? userId.toLowerCase().trim() : '';
+    const cleanBlockedId = typeof blockedUserId === 'string' ? blockedUserId.toLowerCase().trim() : '';
+    if (!cleanUserId || !cleanBlockedId) {
+      throw new BadRequestException('Both userId and blockedUserId are required');
     }
-    const cleanUserId = userId.toLowerCase().trim();
-    const cleanBlockedId = blockedUserId.toLowerCase().trim();
 
     if (CommunityService.blockedUsersMap.has(cleanUserId)) {
       CommunityService.blockedUsersMap.get(cleanUserId)!.delete(cleanBlockedId);
