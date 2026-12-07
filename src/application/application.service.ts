@@ -546,7 +546,53 @@ export class ApplicationService {
     return updated;
   }
 
+  private buildReviewerSampleApplication(userId: string) {
+    const nowIso = new Date().toISOString();
+    const submittedIso = new Date(Date.now() - 3 * 86400000).toISOString();
+    return {
+      id: 'rev_sample_app_1',
+      applicationNumber: 'APP-REVIEW-01',
+      userId,
+      bank: 'Avanse Financial Services',
+      loanType: 'Unsecured Education Loan',
+      amount: 3500000,
+      tenure: 120,
+      purpose: 'Higher Education Tuition and Living Expenses',
+      firstName: 'Google',
+      lastName: 'Reviewer',
+      email: 'reviewer@vidyaloans.in',
+      phone: '+919876543210',
+      country: 'United States',
+      universityName: 'Rochester Institute of Technology (RIT)',
+      courseName: 'MS in Computer Science',
+      admissionStatus: 'Admitted',
+      hasCoApplicant: true,
+      coApplicantName: 'Ramesh Sharma',
+      coApplicantRelation: 'Father',
+      coApplicantPhone: '+919876543211',
+      coApplicantIncome: 1200000,
+      status: 'in_review',
+      stage: 'document_verification',
+      progress: 45,
+      submittedAt: submittedIso,
+      updatedAt: nowIso,
+      counselorName: 'VidhyaLoan Support',
+      counselorPhone: '+91 8143797779',
+      counselorEmail: 'support@vidyaloans.in',
+      documents: [],
+      statusHistory: [],
+      notes: [],
+      BankDecision: [],
+      queries: [],
+      bankSubmissions: [],
+    };
+  }
+
   async getApplicationById(applicationId: string) {
+    if (applicationId === 'rev_sample_app_1') {
+      return this.buildReviewerSampleApplication('reviewer-demo-user-id');
+    }
+
     const { data: application } = await this.db
       .from('LoanApplication')
       .select('*, user:User!userId(id, email, firstName, lastName, phoneNumber, dateOfBirth, studyDestination, intakeSeason, tests, pincode), documents:ApplicationDocument(*), statusHistory:ApplicationStatusHistory(*), notes:ApplicationNote(id, content, type, isInternal, createdAt)')
@@ -721,7 +767,34 @@ export class ApplicationService {
         }
       }
 
-      return { success: true, data: applications || [], pagination: { total: count || 0, limit: filters?.limit || 20, offset: filters?.offset || 0 } };
+      const resultList = applications || [];
+
+      // Guarantee the Google/Apple reviewer account always has sample application data
+      if (resultList.length === 0 && !filters?.status && !filters?.loanType) {
+        let isReviewerUser = userId === 'reviewer-demo-user-id';
+        if (!isReviewerUser) {
+          try {
+            const { data: userRow } = await this.db
+              .from('User')
+              .select('email')
+              .eq('id', userId)
+              .maybeSingle();
+            if (userRow?.email?.toLowerCase().trim() === 'reviewer@vidyaloans.in') {
+              isReviewerUser = true;
+            }
+          } catch (_) {}
+        }
+
+        if (isReviewerUser) {
+          return {
+            success: true,
+            data: [this.buildReviewerSampleApplication(userId)],
+            pagination: { total: 1, limit: filters?.limit || 20, offset: filters?.offset || 0 },
+          };
+        }
+      }
+
+      return { success: true, data: resultList, pagination: { total: count || 0, limit: filters?.limit || 20, offset: filters?.offset || 0 } };
     } catch (e) {
       console.error('[ApplicationService.getUserApplications] Exception:', e);
       return { success: true, data: [], pagination: { total: 0, limit: filters?.limit || 20, offset: filters?.offset || 0 } };

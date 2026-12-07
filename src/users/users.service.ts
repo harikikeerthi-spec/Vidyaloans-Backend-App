@@ -112,40 +112,58 @@ export class UsersService {
         userId = existing.id;
       }
 
-      // Ensure profile details are complete
-      await this.db.from('User').update({
-        firstName: 'Google',
-        lastName: 'Reviewer',
-        phoneNumber: '9876543210',
-        mobile: '9876543210',
-        dateOfBirth: '1998-05-15',
-        documentVerified: true,
-        goal: 'Master of Science in Computer Science',
-        studyDestination: 'United States',
-        targetUniversity: 'Rochester Institute of Technology (RIT)',
-        courseName: 'MS in Computer Science',
-        intakeSeason: 'Fall 2026',
-        bachelorsDegree: 'B.Tech in Computer Science',
-        gpa: 3.8,
-        workExp: 2,
-        entranceTest: 'GRE',
-        entranceScore: '320',
-        updatedAt: new Date().toISOString()
-      }).eq('id', userId);
+      // Ensure core profile details are complete first (avoids PGRST204 from optional columns)
+      const { error: coreUpdateError } = await this.db
+        .from('User')
+        .update({
+          firstName: 'Google',
+          lastName: 'Reviewer',
+          phoneNumber: '9876543210',
+          mobile: '9876543210',
+          dateOfBirth: '1998-05-15',
+          updatedAt: new Date().toISOString(),
+        })
+        .eq('id', userId);
+      if (coreUpdateError) {
+        console.warn('[UsersService.ensureReviewerProfileAndData] Core user update warning:', coreUpdateError);
+      }
+
+      // Best-effort enrichment of optional academic/profile fields
+      const { error: profileUpdateError } = await this.db
+        .from('User')
+        .update({
+          goal: 'Master of Science in Computer Science',
+          studyDestination: 'United States',
+          targetUniversity: 'Rochester Institute of Technology (RIT)',
+          courseName: 'MS in Computer Science',
+          intakeSeason: 'Fall 2026',
+          bachelorsDegree: 'B.Tech in Computer Science',
+          gpa: 3.8,
+          workExp: 2,
+          entranceTest: 'GRE',
+          entranceScore: '320',
+        })
+        .eq('id', userId);
+      if (profileUpdateError) {
+        console.warn('[UsersService.ensureReviewerProfileAndData] Optional profile update warning:', profileUpdateError);
+      }
 
       // Check if sample loan application exists
       const { data: existingApps } = await this.db.from('LoanApplication').select('id').eq('userId', userId);
       if (!existingApps || existingApps.length === 0) {
-        await this.db.from('LoanApplication').insert({
-          id: randomUUID(),
-          applicationNumber: `APP-${Date.now().toString().slice(-6)}`,
+        const nowIso = new Date().toISOString();
+        const submittedIso = new Date(Date.now() - 3 * 86400000).toISOString();
+        const appId = randomUUID();
+        const appNumber = `APP-${Date.now().toString().slice(-6)}`;
+
+        const { error: appInsertError } = await this.db.from('LoanApplication').insert({
+          id: appId,
+          applicationNumber: appNumber,
           userId,
           bank: 'Avanse Financial Services',
           loanType: 'Unsecured Education Loan',
           amount: 3500000,
           tenure: 120,
-          interestRate: 10.5,
-          processingFee: 15000,
           purpose: 'Higher Education Tuition and Living Expenses',
           firstName: 'Google',
           lastName: 'Reviewer',
@@ -158,7 +176,7 @@ export class UsersService {
           city: 'Hyderabad',
           state: 'Telangana',
           pincode: '500081',
-          country: 'India',
+          country: 'United States',
           employmentType: 'Salaried',
           universityName: 'Rochester Institute of Technology (RIT)',
           courseName: 'MS in Computer Science',
@@ -172,10 +190,38 @@ export class UsersService {
           status: 'in_review',
           stage: 'document_verification',
           progress: 45,
-          date: new Date().toISOString(),
-          submittedAt: new Date(Date.now() - 3 * 86400000).toISOString(),
-          updatedAt: new Date().toISOString()
+          submittedAt: submittedIso,
+          updatedAt: nowIso,
         });
+
+        if (appInsertError) {
+          console.warn('[UsersService.ensureReviewerProfileAndData] Full LoanApplication insert failed, retrying minimal insert:', appInsertError);
+          const { error: minimalError } = await this.db.from('LoanApplication').insert({
+            id: appId,
+            applicationNumber: appNumber,
+            userId,
+            bank: 'Avanse Financial Services',
+            loanType: 'Unsecured Education Loan',
+            amount: 3500000,
+            tenure: 120,
+            purpose: 'Higher Education Tuition and Living Expenses',
+            firstName: 'Google',
+            lastName: 'Reviewer',
+            email: 'reviewer@vidyaloans.in',
+            phone: '+919876543210',
+            country: 'United States',
+            universityName: 'Rochester Institute of Technology (RIT)',
+            courseName: 'MS in Computer Science',
+            status: 'in_review',
+            stage: 'document_verification',
+            progress: 45,
+            submittedAt: submittedIso,
+            updatedAt: nowIso,
+          });
+          if (minimalError) {
+            console.error('[UsersService.ensureReviewerProfileAndData] Minimal LoanApplication insert also failed:', minimalError);
+          }
+        }
       }
     } catch (err) {
       console.error('[UsersService.ensureReviewerProfileAndData] Error:', err);
