@@ -11,6 +11,8 @@ export class BlogService {
 
   constructor(private supabase: SupabaseService) {}
 
+  private readonly publishedFilter = 'isPublished.eq.true,and(status.eq.published,visibility.eq.public)';
+
   private normalizeTagName(tag: string) {
     return (tag || '').trim().replace(/^#/, '').toLowerCase();
   }
@@ -47,7 +49,7 @@ export class BlogService {
     let query = this.db
       .from('Blog')
       .select('id, title, slug, excerpt, category, authorName, authorImage, authorRole, featuredImage, readTime, views, isFeatured, publishedAt, createdAt, tags:BlogTag(tag:Tag(name))', { count: 'exact' })
-      .eq('isPublished', true)
+      .or(this.publishedFilter)
       .order('isFeatured', { ascending: false })
       .order('publishedAt', { ascending: false })
       .range(offset, offset + limit - 1);
@@ -67,7 +69,7 @@ export class BlogService {
     const { data: blog } = await this.db
       .from('Blog')
       .select('id, title, slug, excerpt, category, authorName, authorImage, authorRole, featuredImage, readTime, views, publishedAt, tags:BlogTag(tag:Tag(name))')
-      .eq('isPublished', true)
+      .or(this.publishedFilter)
       .eq('isFeatured', true)
       .order('publishedAt', { ascending: false })
       .limit(1)
@@ -142,7 +144,7 @@ export class BlogService {
     const { data: blogs } = await this.db
       .from('Blog')
       .select('id, title, slug, excerpt, category, authorName, authorImage, featuredImage, readTime, views, publishedAt, tags:BlogTag(tag:Tag(name))')
-      .eq('isPublished', true)
+      .or(this.publishedFilter)
       .order('views', { ascending: false })
       .limit(limit);
     return { success: true, data: (blogs || []).map((b) => this.mapTags(b)) };
@@ -175,7 +177,7 @@ export class BlogService {
   }
 
   async getCategories() {
-    const { data: blogs } = await this.db.from('Blog').select('category').eq('isPublished', true);
+    const { data: blogs } = await this.db.from('Blog').select('category').or(this.publishedFilter);
     const counts: Record<string, number> = {};
     for (const b of blogs || []) {
       counts[b.category] = (counts[b.category] || 0) + 1;
@@ -187,7 +189,7 @@ export class BlogService {
     const { data: blogs } = await this.db
       .from('Blog')
       .select('id, title, slug, excerpt, category, featuredImage, readTime, publishedAt, tags:BlogTag(tag:Tag(name))')
-      .eq('isPublished', true)
+      .or(this.publishedFilter)
       .eq('category', category)
       .neq('slug', excludeSlug)
       .order('publishedAt', { ascending: false })
@@ -201,11 +203,13 @@ export class BlogService {
     }
 
     const { tags = [], ...rest } = data;
+    const isNowPublished = rest.isPublished === true || (rest.status === 'published' && rest.visibility !== 'private');
     const { data: blog, error } = await this.db
       .from('Blog')
       .insert({
         ...rest,
-        publishedAt: rest.isPublished ? new Date().toISOString() : null,
+        isPublished: isNowPublished,
+        publishedAt: isNowPublished ? (rest.publishedAt || new Date().toISOString()) : null,
       })
       .select('id, title, slug, excerpt, content, category, authorName, authorImage, authorRole, featuredImage, readTime, isFeatured, isPublished, publishedAt, createdAt')
       .single();
@@ -232,7 +236,10 @@ export class BlogService {
 
     const { tags, ...rest } = data;
     const updateData: any = { ...rest };
-    if (data.isPublished && !existingBlog.publishedAt) {
+    if (data.status === 'published' && data.visibility !== 'private') {
+      updateData.isPublished = true;
+    }
+    if ((data.isPublished || updateData.isPublished) && !existingBlog.publishedAt) {
       updateData.publishedAt = new Date().toISOString();
     }
 
@@ -261,7 +268,7 @@ export class BlogService {
     const { data: blogs } = await this.db
       .from('Blog')
       .select('id, title, slug, excerpt, category, featuredImage, readTime, publishedAt, tags:BlogTag(tag:Tag(name))')
-      .eq('isPublished', true)
+      .or(this.publishedFilter)
       .or(`title.ilike.%${query}%,excerpt.ilike.%${query}%,content.ilike.%${query}%`)
       .order('publishedAt', { ascending: false })
       .limit(limit);
@@ -271,14 +278,14 @@ export class BlogService {
   async getAllTags(limit?: number) {
     const { data: tags } = await this.db
       .from('Tag')
-      .select('id, name, slug, blogs:BlogTag(blogId, blog:Blog(isPublished))')
+      .select('id, name, slug, blogs:BlogTag(blogId, blog:Blog(isPublished, status, visibility))')
       .order('name', { ascending: true });
 
     let tagsWithCount = (tags || [])
       .map((tag: any) => ({
         name: tag.name,
         slug: tag.slug,
-        count: (tag.blogs || []).filter((b: any) => b.blog?.isPublished).length,
+        count: (tag.blogs || []).filter((b: any) => b.blog?.isPublished || (b.blog?.status === 'published' && b.blog?.visibility === 'public')).length,
       }))
       .filter((t) => t.count > 0)
       .sort((a, b) => b.count - a.count);
@@ -302,7 +309,7 @@ export class BlogService {
     const { data: blogs, count } = await this.db
       .from('Blog')
       .select('id, title, slug, excerpt, category, featuredImage, readTime, publishedAt, tags:BlogTag(tag:Tag(name))', { count: 'exact' })
-      .eq('isPublished', true)
+      .or(this.publishedFilter)
       .in('id', blogIds)
       .order('publishedAt', { ascending: false })
       .range(offset, offset + limit - 1);
@@ -566,9 +573,9 @@ export class BlogService {
       { data: viewsData },
     ] = await Promise.all([
       this.db.from('Blog').select('*', { count: 'exact', head: true }),
-      this.db.from('Blog').select('*', { count: 'exact', head: true }).eq('isPublished', true),
-      this.db.from('Blog').select('*', { count: 'exact', head: true }).eq('isPublished', false),
-      this.db.from('Blog').select('*', { count: 'exact', head: true }).eq('isFeatured', true).eq('isPublished', true),
+      this.db.from('Blog').select('*', { count: 'exact', head: true }).or(this.publishedFilter),
+      this.db.from('Blog').select('*', { count: 'exact', head: true }).eq('isPublished', false).neq('status', 'published'),
+      this.db.from('Blog').select('*', { count: 'exact', head: true }).eq('isFeatured', true).or(this.publishedFilter),
       this.db.from('Blog').select('views'),
     ]);
 

@@ -650,8 +650,7 @@ export class CommunityController {
      * GET /community/forum & GET /community/forum/posts
      * IMPORTANT: Must be declared BEFORE forum/:id to avoid being captured by the dynamic param route.
      */
-    @Get('forum')
-    @Get('forum/posts')
+    @Get(['forum', 'forum/posts'])
     async getForumPosts(
         @Query('category') category?: string,
         @Query('topic') topic?: string,
@@ -712,8 +711,7 @@ export class CommunityController {
         return this.communityService.getForumPosts({ category, limit, offset, sort }, userId);
     }
 
-    @Get('forum/:id')
-    @Get('forum/posts/:id')
+    @Get(['forum/:id', 'forum/posts/:id'])
     async getForumPostById(@Param('id') id: string, @Request() req) {
         let userId: string | undefined;
         try {
@@ -770,9 +768,7 @@ export class CommunityController {
     /**
      * POST /community/posts & POST /community/forum/posts & POST /community/forum to create a new forum post
      */
-    @Post('posts')
-    @Post('forum/posts')
-    @Post('forum')
+    @Post(['posts', 'forum/posts', 'forum'])
     @UseGuards(UserGuard)
     async createPostAlias(@Request() req, @Body() body: any) {
         // Enforce allowed categories server-side to prevent off-topic posts
@@ -832,9 +828,7 @@ export class CommunityController {
         return this.communityService.createForumPost(req.user.id, body);
     }
 
-    @Get('forum/posts/:id/comments')
-    @Get('posts/:id/comments')
-    @Get('forum/:id/comments')
+    @Get(['forum/posts/:id/comments', 'posts/:id/comments', 'forum/:id/comments'])
     async getForumComments(@Param('id') id: string, @Request() req) {
         let userId: string | undefined;
         try {
@@ -854,12 +848,14 @@ export class CommunityController {
         };
     }
 
-    @Post('forum/:id/comment')
-    @Post('forum/:id/comments')
-    @Post('forum/posts/:id/comments')
-    @Post('forum/posts/:id/comment')
-    @Post('posts/:id/comments')
-    @Post('posts/:id/comment')
+    @Post([
+        'forum/:id/comment',
+        'forum/:id/comments',
+        'forum/posts/:id/comments',
+        'forum/posts/:id/comment',
+        'posts/:id/comments',
+        'posts/:id/comment',
+    ])
     @UseGuards(UserGuard)
     async createForumComment(
         @Request() req,
@@ -884,9 +880,7 @@ export class CommunityController {
         return this.communityService.likeForumComment(req.user.id, id);
     }
 
-    @Post('forum/:id/like')
-    @Post('forum/posts/:id/like')
-    @Post('posts/:id/like')
+    @Post(['forum/:id/like', 'forum/posts/:id/like', 'posts/:id/like'])
     @UseGuards(UserGuard)
     async likeForumPost(
         @Request() req,
@@ -895,9 +889,7 @@ export class CommunityController {
         return this.communityService.likeForumPost(req.user.id, id);
     }
 
-    @Post('forum/:id/share')
-    @Post('forum/posts/:id/share')
-    @Post('posts/:id/share')
+    @Post(['forum/:id/share', 'forum/posts/:id/share', 'posts/:id/share'])
     @UseGuards(UserGuard)
     async shareForumPost(@Param('id') id: string) {
         return this.communityService.shareForumPost(id);
