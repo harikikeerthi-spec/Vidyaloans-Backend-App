@@ -1,4 +1,4 @@
-import { Injectable, UnauthorizedException, BadRequestException } from '@nestjs/common';
+import { Injectable, UnauthorizedException, BadRequestException, HttpException, HttpStatus } from '@nestjs/common';
 import { UsersService } from '../users/users.service';
 import { FirebaseAuthService } from './firebase-auth.service';
 import { EmailService } from './email.service';
@@ -8,7 +8,17 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 
 @Injectable()
 export class AuthService {
+  private static readonly OTP_TTL_MS = 5 * 60 * 1000; // 5 minutes
+  private static readonly MAX_VERIFY_ATTEMPTS = 5;
+  private static readonly VERIFY_LOCKOUT_MS = 15 * 60 * 1000; // 15 minutes
+  private static readonly SEND_OTP_WINDOW_MS = 60 * 60 * 1000; // 1 hour
+  private static readonly MAX_SEND_OTP_PER_EMAIL = 3;
+  private static readonly MAX_SEND_OTP_PER_IP = 5;
+  private static readonly MAX_SEND_OTP_PER_DEVICE = 5;
+
   private otps = new Map<string, { otp: string; expiresAt: number }>();
+  private verifyAttempts = new Map<string, { failedAttempts: number; lockedUntil?: number }>();
+  private sendOtpBuckets = new Map<string, number[]>();
   private signupData = new Map<string, {
     firstName?: string;
     lastName?: string;
@@ -241,38 +251,104 @@ export class AuthService {
     }
   }
 
+  private getActiveTimestamps(key: string, now: number): number[] {
+    const cutoff = now - AuthService.SEND_OTP_WINDOW_MS;
+    const recent = (this.sendOtpBuckets.get(key) || []).filter((ts) => ts > cutoff);
+    if (recent.length > 0) {
+      this.sendOtpBuckets.set(key, recent);
+    } else {
+      this.sendOtpBuckets.delete(key);
+    }
+    return recent;
+  }
+
+  private enforceAndRecordSendOtpRateLimits(
+    cleanEmail: string,
+    context?: { clientIp?: string; deviceId?: string },
+  ): void {
+    const now = Date.now();
+
+    const verifyState = this.verifyAttempts.get(cleanEmail);
+    if (verifyState?.lockedUntil && now < verifyState.lockedUntil) {
+      const minutesLeft = Math.max(1, Math.ceil((verifyState.lockedUntil - now) / 60000));
+      throw new HttpException(
+        {
+          success: false,
+          statusCode: HttpStatus.TOO_MANY_REQUESTS,
+          message: `Too many failed OTP attempts. Please try again in ${minutesLeft} minute(s).`,
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+
+    const checks: Array<{ key: string; limit: number }> = [
+      { key: `email:${cleanEmail}`, limit: AuthService.MAX_SEND_OTP_PER_EMAIL },
+    ];
+    const cleanIp = (context?.clientIp || '').trim();
+    if (cleanIp) {
+      checks.push({ key: `ip:${cleanIp}`, limit: AuthService.MAX_SEND_OTP_PER_IP });
+    }
+    const cleanDevice = (context?.deviceId || '').trim();
+    if (cleanDevice) {
+      checks.push({ key: `device:${cleanDevice}`, limit: AuthService.MAX_SEND_OTP_PER_DEVICE });
+    }
+
+    for (const check of checks) {
+      const timestamps = this.getActiveTimestamps(check.key, now);
+      if (timestamps.length >= check.limit) {
+        throw new HttpException(
+          {
+            success: false,
+            statusCode: HttpStatus.TOO_MANY_REQUESTS,
+            message: 'Too many OTP requests. Please wait before requesting another code.',
+          },
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+    }
+
+    for (const check of checks) {
+      const timestamps = this.getActiveTimestamps(check.key, now);
+      timestamps.push(now);
+      this.sendOtpBuckets.set(check.key, timestamps);
+    }
+  }
+
   // ==================== UNIFIED OTP FLOW ====================
 
   /**
    * Send OTP to email - works for both new and existing users
    * Step 1 of unified flow
    */
-  async sendOtpUnified(email: string) {
+  async sendOtpUnified(
+    email: string,
+    context?: { clientIp?: string; deviceId?: string },
+  ) {
     const emailErrorMsg = this.validateEmailAddress(email);
     if (emailErrorMsg) {
       return { success: false, message: emailErrorMsg };
     }
 
     const cleanEmail = email.trim().toLowerCase();
+    const isReviewer = cleanEmail === 'reviewer@vidyaloans.in';
+
+    if (!isReviewer) {
+      this.enforceAndRecordSendOtpRateLimits(cleanEmail, context);
+    }
 
     try {
-      const isReviewer = cleanEmail === 'reviewer@vidyaloans.in';
       if (isReviewer) {
         this.otps.set(cleanEmail, { otp: '123456', expiresAt: Date.now() + 86400000 });
         await this.usersService.ensureReviewerProfileAndData(cleanEmail);
         return {
           success: true,
           message: 'OTP sent successfully',
-          userExists: true,
         };
       }
 
-      // Check if user exists
-      const existingUser = await this.usersService.findOne(cleanEmail);
-
       // Generate OTP
       const otp = Math.floor(100000 + Math.random() * 900000).toString();
-      this.otps.set(cleanEmail, { otp, expiresAt: Date.now() + 300000 }); // Expires in 5 minutes
+      this.otps.set(cleanEmail, { otp, expiresAt: Date.now() + AuthService.OTP_TTL_MS }); // Expires in 5 minutes
 
       // Send OTP via email
       try {
@@ -291,7 +367,6 @@ export class AuthService {
       return {
         success: true,
         message: 'OTP sent successfully',
-        userExists: !!existingUser, // Return whether user exists or not
       };
     } catch (error) {
       console.error('[AuthService] Database or Email error in sendOtpUnified:', error);
@@ -316,22 +391,64 @@ export class AuthService {
     const cleanOtp = (otp || '').trim();
     const isReviewer = cleanEmail === 'reviewer@vidyaloans.in';
     const isReviewerMasterOtp = isReviewer && cleanOtp === '123456';
+    const now = Date.now();
+
+    if (!isReviewer) {
+      const currentState = this.verifyAttempts.get(cleanEmail);
+      if (currentState?.lockedUntil && now < currentState.lockedUntil) {
+        const minutesLeft = Math.max(1, Math.ceil((currentState.lockedUntil - now) / 60000));
+        throw new HttpException(
+          {
+            success: false,
+            statusCode: HttpStatus.TOO_MANY_REQUESTS,
+            message: `Too many failed OTP attempts. Please try again in ${minutesLeft} minute(s).`,
+          },
+          HttpStatus.TOO_MANY_REQUESTS,
+        );
+      }
+      if (currentState?.lockedUntil && now >= currentState.lockedUntil) {
+        this.verifyAttempts.delete(cleanEmail);
+      }
+    }
 
     const stored = this.otps.get(cleanEmail);
-    
+
     if (!isReviewerMasterOtp) {
-      if (!stored || stored.otp !== cleanOtp) {
-        throw new BadRequestException('Invalid OTP. Please enter the right one to login.');
+      if (stored && now > stored.expiresAt) {
+        this.otps.delete(cleanEmail);
+        if (stored.otp === cleanOtp) {
+          throw new BadRequestException('OTP has expired. Please request a new OTP.');
+        }
       }
 
-      if (Date.now() > stored.expiresAt) {
-        this.otps.delete(cleanEmail);
-        throw new BadRequestException('OTP has expired. Please request a new OTP.');
+      if (!stored || now > stored.expiresAt || stored.otp !== cleanOtp) {
+        if (!isReviewer) {
+          const prev = this.verifyAttempts.get(cleanEmail)?.failedAttempts || 0;
+          const next = prev + 1;
+          if (next >= AuthService.MAX_VERIFY_ATTEMPTS) {
+            this.verifyAttempts.set(cleanEmail, {
+              failedAttempts: next,
+              lockedUntil: now + AuthService.VERIFY_LOCKOUT_MS,
+            });
+            this.otps.delete(cleanEmail);
+            throw new HttpException(
+              {
+                success: false,
+                statusCode: HttpStatus.TOO_MANY_REQUESTS,
+                message: 'Too many failed OTP attempts. Sign-in is locked for 15 minutes.',
+              },
+              HttpStatus.TOO_MANY_REQUESTS,
+            );
+          }
+          this.verifyAttempts.set(cleanEmail, { failedAttempts: next });
+        }
+        throw new BadRequestException('Invalid OTP. Please enter the right one to login.');
       }
     }
 
     if (!isReviewer) {
       this.otps.delete(cleanEmail);
+      this.verifyAttempts.delete(cleanEmail);
     }
 
     try {

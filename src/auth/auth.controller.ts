@@ -1,4 +1,4 @@
-import { Controller, Post, Body, Get, Param, Delete, HttpCode, HttpStatus } from '@nestjs/common';
+import { Controller, Post, Body, Get, Param, Delete, HttpCode, HttpStatus, Req } from '@nestjs/common';
 import { AuthService } from './auth.service';
 import { UsersService } from '../users/users.service';
 import { ReferralService } from '../referral/referral.service';
@@ -28,17 +28,27 @@ export class AuthController {
    * Step 1: Send OTP to email (Works for both new and existing users)
    * POST /auth/send-otp
    * @body email: string (required)
-   * @returns { success: boolean, message: string, userExists: boolean }
+   * @returns { success: boolean, message: string }
    */
   @Post('send-otp')
-  async sendOtp(@Body() body: { email: string }) {
+  async sendOtp(@Req() req: any, @Body() body: { email: string }) {
     if (!body || !body.email) {
       return {
         success: false,
         message: 'Email address is required',
       };
     }
-    return this.authService.sendOtpUnified(body.email);
+    const forwarded = req?.headers?.['x-forwarded-for'];
+    const rawForwarded = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+    const clientIp =
+      (typeof rawForwarded === 'string' && rawForwarded.split(',')[0]?.trim()) ||
+      req?.ip ||
+      req?.socket?.remoteAddress ||
+      '';
+    const rawDevice = req?.headers?.['x-device-id'] || req?.headers?.['device-id'];
+    const deviceId = typeof rawDevice === 'string' ? rawDevice.trim() : '';
+
+    return this.authService.sendOtpUnified(body.email, { clientIp, deviceId });
   }
 
   /**
