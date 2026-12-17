@@ -85,8 +85,24 @@ describe('Blog & Community Visibility and Routing', () => {
         { provide: AuthorizationService, useValue: {} },
         { provide: AuditLogService, useValue: { logAction: jest.fn() } },
         { provide: OpenRouterService, useValue: {} },
-        { provide: JwtService, useValue: { decode: jest.fn(), verifyAsync: jest.fn() } },
-        { provide: UsersService, useValue: {} },
+        {
+          provide: JwtService,
+          useValue: {
+            decode: jest.fn(),
+            verifyAsync: jest.fn(async (token: string) => {
+              if (token === 'test-token') return { email: 'student@example.com' };
+              throw new Error('Invalid token');
+            }),
+          },
+        },
+        {
+          provide: UsersService,
+          useValue: {
+            findOne: jest.fn(async (email: string) =>
+              email === 'student@example.com' ? { id: 'user-1', email, role: 'student' } : null,
+            ),
+          },
+        },
       ],
     }).compile();
 
@@ -106,9 +122,13 @@ describe('Blog & Community Visibility and Routing', () => {
     expect(res.body.data[0].slug).toBe('education-loan-for-fall-2027');
   });
 
-  it('GET /api/community/forum/posts, /forum, and /posts all return 200 instead of falling through to :id 404', async () => {
+  it('GET /api/community/forum/posts, /forum, and /posts require login and return 200 when authenticated', async () => {
     for (const ep of ['/api/community/forum/posts', '/api/community/forum', '/api/community/posts']) {
-      const res = await request(app.getHttpServer()).get(ep).expect(200);
+      await request(app.getHttpServer()).get(ep).expect(401);
+      const res = await request(app.getHttpServer())
+        .get(ep)
+        .set('Authorization', 'Bearer test-token')
+        .expect(200);
       expect(res.body.success).toBe(true);
       expect(res.body.data.length).toBe(1);
     }

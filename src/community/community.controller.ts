@@ -20,11 +20,17 @@ import { UserGuard } from '../auth/user.guard';
 import { JwtService } from '@nestjs/jwt';
 
 @Controller('community')
+@UseGuards(UserGuard)
 export class CommunityController {
     constructor(
         private communityService: CommunityService,
         private jwtService: JwtService
     ) { }
+
+    private getUserDisplayName(user: any): string {
+        const full = [user?.firstName, user?.lastName].filter(Boolean).join(' ').trim();
+        return full || user?.email || 'Student';
+    }
 
     // ==================== MENTORSHIP ENDPOINTS ====================
 
@@ -86,6 +92,7 @@ export class CommunityController {
      */
     @Post('mentors/:id/book')
     async bookMentorSession(
+        @Request() req,
         @Param('id') mentorId: string,
         @Body()
         body: {
@@ -97,7 +104,10 @@ export class CommunityController {
             message?: string;
         },
     ) {
-        return this.communityService.bookMentorSession(mentorId, body);
+        return this.communityService.bookMentorSession(mentorId, {
+            ...body,
+            studentEmail: req.user?.email || body?.studentEmail,
+        });
     }
 
     /**
@@ -107,6 +117,7 @@ export class CommunityController {
      */
     @Post('mentors/apply')
     async applyAsMentor(
+        @Request() req,
         @Body()
         body: {
             name: string;
@@ -122,7 +133,10 @@ export class CommunityController {
             linkedIn?: string;
         },
     ) {
-        return this.communityService.applyAsMentor(body);
+        return this.communityService.applyAsMentor({
+            ...body,
+            email: req.user?.email || body?.email,
+        });
     }
 
     /**
@@ -216,6 +230,7 @@ export class CommunityController {
      */
     @Post('events/:id/register')
     async registerForEvent(
+        @Request() req,
         @Param('id') eventId: string,
         @Body()
         body: {
@@ -224,7 +239,10 @@ export class CommunityController {
             phone?: string;
         },
     ) {
-        return this.communityService.registerForEvent(eventId, body);
+        return this.communityService.registerForEvent(eventId, {
+            ...body,
+            email: req.user?.email || body?.email,
+        });
     }
 
     // ==================== SUCCESS STORIES ENDPOINTS ====================
@@ -280,6 +298,7 @@ export class CommunityController {
      */
     @Post('stories/submit')
     async submitStory(
+        @Request() req,
         @Body()
         body: {
             name: string;
@@ -295,7 +314,10 @@ export class CommunityController {
             image?: string;
         },
     ) {
-        return this.communityService.submitStory(body);
+        return this.communityService.submitStory({
+            ...body,
+            email: req.user?.email || body?.email,
+        });
     }
 
     // ==================== RESOURCES ENDPOINTS ====================
@@ -661,15 +683,7 @@ export class CommunityController {
         @Query('sort') sort?: string,
         @Request() req?,
     ) {
-        let userId: string | undefined;
-        // Try to get user ID if token present
-        try {
-            if (req?.headers?.authorization) {
-                const token = req.headers.authorization.split(' ')[1];
-                const decoded = this.jwtService.decode(token) as any;
-                userId = decoded?.id;
-            }
-        } catch (e) { }
+        const userId: string | undefined = req?.user?.id;
 
         const effectiveCategory = category || topic;
         const parsedLimit = limit ? parseInt(limit, 10) : 20;
@@ -699,34 +713,14 @@ export class CommunityController {
         const category = topic || categoryParam;
         const limit = limitStr ? parseInt(limitStr, 10) : 20;
         const offset = page ? (parseInt(page, 10) - 1) * limit : 0;
-        let userId: string | undefined;
-        try {
-            if (req?.headers?.authorization) {
-                const token = req.headers.authorization.split(' ')[1];
-                const decoded = this.jwtService.decode(token) as any;
-                userId = decoded?.id;
-            }
-        } catch (e) { }
+        const userId: string | undefined = req?.user?.id;
 
         return this.communityService.getForumPosts({ category, limit, offset, sort }, userId);
     }
 
     @Get(['forum/:id', 'forum/posts/:id'])
     async getForumPostById(@Param('id') id: string, @Request() req) {
-        let userId: string | undefined;
-        try {
-            const authHeader = req.headers.authorization;
-            if (authHeader && authHeader.startsWith('Bearer ')) {
-                const token = authHeader.split(' ')[1];
-                const decoded = this.jwtService.decode(token) as any;
-                if (decoded && decoded.id) {
-                    userId = decoded.id;
-                }
-            }
-        } catch (e) {
-            // ignore token errors
-        }
-        return this.communityService.getForumPostById(id, userId);
+        return this.communityService.getForumPostById(id, req.user?.id);
     }
 
     /**
@@ -750,19 +744,7 @@ export class CommunityController {
      */
     @Get('posts/:id')
     async getPostByIdAlias(@Param('id') id: string, @Request() req) {
-        let userId: string | undefined;
-        try {
-            const authHeader = req.headers.authorization;
-            if (authHeader && authHeader.startsWith('Bearer ')) {
-                const token = authHeader.split(' ')[1];
-                const decoded = this.jwtService.decode(token) as any;
-                if (decoded && decoded.id) {
-                    userId = decoded.id;
-                }
-            }
-        } catch (e) { }
-
-        return this.communityService.getForumPostById(id, userId);
+        return this.communityService.getForumPostById(id, req.user?.id);
     }
 
     /**
@@ -830,18 +812,7 @@ export class CommunityController {
 
     @Get(['forum/posts/:id/comments', 'posts/:id/comments', 'forum/:id/comments'])
     async getForumComments(@Param('id') id: string, @Request() req) {
-        let userId: string | undefined;
-        try {
-            const authHeader = req.headers.authorization;
-            if (authHeader && authHeader.startsWith('Bearer ')) {
-                const token = authHeader.split(' ')[1];
-                const decoded = this.jwtService.decode(token) as any;
-                if (decoded && decoded.id) {
-                    userId = decoded.id;
-                }
-            }
-        } catch (e) { }
-        const postData = await this.communityService.getForumPostById(id, userId);
+        const postData = await this.communityService.getForumPostById(id, req.user?.id);
         return {
             success: true,
             data: postData.data?.comments || []
@@ -1029,19 +1000,9 @@ export class CommunityController {
      */
     @Get('direct-chats')
     async getDirectConversations(
-        @Query('userId') userId: string,
-        @Query('email') email?: string,
-        @Request() req?: any,
+        @Request() req,
     ) {
-        let userEmail = email;
-        try {
-            if (req?.headers?.authorization) {
-                const token = req.headers.authorization.split(' ')[1];
-                const decoded = this.jwtService.decode(token) as any;
-                if (decoded?.email && !userEmail) userEmail = decoded.email;
-            }
-        } catch (_) {}
-        return this.communityService.getDirectConversations(userId || 'user_me', userEmail);
+        return this.communityService.getDirectConversations(req.user.id, req.user.email);
     }
 
     /**
@@ -1050,22 +1011,18 @@ export class CommunityController {
      */
     @Get('direct-chats/:conversationId/messages')
     async getDirectMessages(
+        @Request() req,
         @Param('conversationId') conversationId: string,
-        @Query('userId') userId?: string,
-        @Query('email') email?: string,
         @Query('peerId') peerId?: string,
         @Query('peerEmail') peerEmail?: string,
-        @Request() req?: any,
     ) {
-        let userEmail = email;
-        try {
-            if (req?.headers?.authorization) {
-                const token = req.headers.authorization.split(' ')[1];
-                const decoded = this.jwtService.decode(token) as any;
-                if (decoded?.email && !userEmail) userEmail = decoded.email;
-            }
-        } catch (_) {}
-        return this.communityService.getDirectMessages(conversationId, userId, userEmail, peerId, peerEmail);
+        return this.communityService.getDirectMessages(
+            conversationId,
+            req.user.id,
+            req.user.email,
+            peerId,
+            peerEmail,
+        );
     }
 
     /**
@@ -1074,18 +1031,11 @@ export class CommunityController {
      */
     @Post('direct-chats/send')
     async sendDirectMessage(@Request() req, @Body() body: any) {
-        let senderEmail = body?.senderEmail;
-        try {
-            if (req?.headers?.authorization) {
-                const token = req.headers.authorization.split(' ')[1];
-                const decoded = this.jwtService.decode(token) as any;
-                if (decoded?.email && !senderEmail) senderEmail = decoded.email;
-            }
-        } catch (_) {}
-        const senderId = req.user?.id || body.senderId || senderEmail || 'user_me';
-        return this.communityService.sendDirectMessage(senderId, {
+        return this.communityService.sendDirectMessage(req.user.id, {
             ...body,
-            senderEmail: senderEmail || body?.senderEmail,
+            senderId: req.user.id,
+            senderEmail: req.user.email,
+            senderName: body?.senderName || this.getUserDisplayName(req.user),
         });
     }
 
@@ -1095,12 +1045,12 @@ export class CommunityController {
      */
     @Post('direct-chats/:conversationId/read')
     async markDirectConversationRead(
+        @Request() req,
         @Param('conversationId') conversationId: string,
-        @Body() body: any,
     ) {
         return this.communityService.markDirectConversationRead(
             conversationId,
-            body?.userId || body?.email || 'user_me',
+            req.user.id,
         );
     }
 
@@ -1112,8 +1062,13 @@ export class CommunityController {
     }
 
     @Post('groups')
-    async createSmartGroup(@Body() body: any) {
-        return this.communityService.createSmartGroup(body);
+    async createSmartGroup(@Request() req, @Body() body: any) {
+        return this.communityService.createSmartGroup({
+            ...body,
+            createdBy: req.user.id,
+            adminEmail: req.user.email,
+            adminName: body?.adminName || this.getUserDisplayName(req.user),
+        });
     }
 
     @Get('groups/:groupId/messages')
@@ -1123,25 +1078,36 @@ export class CommunityController {
 
     @Post('groups/:groupId/messages')
     async sendGroupMessage(
+        @Request() req,
         @Param('groupId') groupId: string,
         @Body() body: any,
     ) {
-        return this.communityService.sendGroupMessage(groupId, body);
+        return this.communityService.sendGroupMessage(groupId, {
+            ...body,
+            senderId: req.user.id,
+            senderEmail: req.user.email,
+            sender: body?.sender || this.getUserDisplayName(req.user),
+        });
     }
 
     @Post('groups/:groupId/join')
-    async joinGroup(@Param('groupId') groupId: string, @Body() body: any) {
-        return this.communityService.joinGroup(groupId, body?.userId);
+    async joinGroup(@Request() req, @Param('groupId') groupId: string) {
+        return this.communityService.joinGroup(groupId, req.user.id);
     }
 
     @Post('groups/:groupId/leave')
-    async leaveGroup(@Param('groupId') groupId: string, @Body() body: any) {
-        return this.communityService.leaveGroup(groupId, body?.userId);
+    async leaveGroup(@Request() req, @Param('groupId') groupId: string) {
+        return this.communityService.leaveGroup(groupId, req.user.id);
     }
 
     @Post('groups/:groupId/join-request')
-    async requestGroupJoin(@Param('groupId') groupId: string, @Body() body: any) {
-        return this.communityService.requestGroupJoin(groupId, body);
+    async requestGroupJoin(@Request() req, @Param('groupId') groupId: string, @Body() body: any) {
+        return this.communityService.requestGroupJoin(groupId, {
+            ...body,
+            applicantId: req.user.id,
+            applicantEmail: req.user.email,
+            applicantName: body?.applicantName || this.getUserDisplayName(req.user),
+        });
     }
 
     @Get('groups/:groupId/join-requests')
@@ -1160,17 +1126,7 @@ export class CommunityController {
         @Body() body: any,
         @Request() req: any,
     ) {
-        let userEmail = body?.email || body?.adminEmail;
-        let userRole = '';
-        try {
-            if (req?.headers?.authorization) {
-                const token = req.headers.authorization.split(' ')[1];
-                const decoded = this.jwtService.decode(token) as any;
-                if (decoded?.email) userEmail = decoded.email;
-                if (decoded?.role) userRole = decoded.role;
-            }
-        } catch (_) {}
-        return this.communityService.updateSmartGroup(groupId, body, userEmail, userRole);
+        return this.communityService.updateSmartGroup(groupId, body, req.user.email, req.user.role);
     }
 
     @Patch('groups/:groupId')
@@ -1186,40 +1142,28 @@ export class CommunityController {
     async deleteSmartGroup(
         @Param('groupId') groupId: string,
         @Request() req: any,
-        @Query('email') emailQuery?: string,
-        @Body() body?: any,
     ) {
-        let userEmail = emailQuery || body?.email || body?.adminEmail;
-        let userRole = '';
-
-        try {
-            if (req?.headers?.authorization) {
-                const token = req.headers.authorization.split(' ')[1];
-                const decoded = this.jwtService.decode(token) as any;
-                if (decoded?.email) userEmail = decoded.email;
-                if (decoded?.role) userRole = decoded.role;
-            }
-        } catch (_) {}
-
-        return this.communityService.deleteSmartGroup(groupId, userEmail, userRole);
+        return this.communityService.deleteSmartGroup(groupId, req.user.email, req.user.role);
     }
 
     @Put('groups/:groupId/messages/:messageId')
     async editGroupMessage(
+        @Request() req,
         @Param('groupId') groupId: string,
         @Param('messageId') messageId: string,
         @Body() body: any,
     ) {
-        return this.communityService.editGroupMessage(groupId, messageId, body?.text || '', body?.sender);
+        return this.communityService.editGroupMessage(groupId, messageId, body?.text || '', req.user.email || req.user.id);
     }
 
     @Patch('groups/:groupId/messages/:messageId')
     async patchGroupMessage(
+        @Request() req,
         @Param('groupId') groupId: string,
         @Param('messageId') messageId: string,
         @Body() body: any,
     ) {
-        return this.communityService.editGroupMessage(groupId, messageId, body?.text || '', body?.sender);
+        return this.communityService.editGroupMessage(groupId, messageId, body?.text || '', req.user.email || req.user.id);
     }
 
     @Delete('groups/:groupId/messages/:messageId')
@@ -1238,8 +1182,13 @@ export class CommunityController {
     }
 
     @Post('polls')
-    async createPoll(@Body() body: any) {
-        return this.communityService.createPoll(body);
+    async createPoll(@Request() req, @Body() body: any) {
+        return this.communityService.createPoll({
+            ...body,
+            createdBy: req.user.id,
+            authorEmail: req.user.email,
+            author: body?.author || this.getUserDisplayName(req.user),
+        });
     }
 
     @Post('polls/:id/vote')
@@ -1248,98 +1197,84 @@ export class CommunityController {
         @Body() body: any,
         @Request() req: any,
     ) {
-        const userId = req?.user?.id;
-        return this.communityService.submitPollVote(id, body?.optionIndex ?? 0, userId);
+        return this.communityService.submitPollVote(id, body?.optionIndex ?? 0, req.user.id);
     }
 
     @Delete('polls/:id')
     async deletePoll(
         @Param('id') id: string,
         @Request() req: any,
-        @Query('email') emailQuery?: string,
-        @Body() body?: any,
     ) {
-        let userEmail = emailQuery || body?.email || body?.authorEmail;
-        let userRole = '';
-        try {
-            if (req?.headers?.authorization) {
-                const token = req.headers.authorization.split(' ')[1];
-                const decoded = this.jwtService.decode(token) as any;
-                if (decoded?.email) userEmail = decoded.email;
-                if (decoded?.role) userRole = decoded.role;
-            }
-        } catch (_) {}
-        return this.communityService.deletePoll(id, userEmail, userRole);
+        return this.communityService.deletePoll(id, req.user.email, req.user.role);
     }
 
     // ==================== UGC MODERATION: REPORT & BLOCK ====================
 
     @Post('report')
-    async submitReport(@Body() body: any) {
-        return this.communityService.submitReport(body);
+    async submitReport(@Request() req, @Body() body: any) {
+        return this.communityService.submitReport({
+            ...body,
+            reporterEmail: req.user.email || req.user.id,
+        });
     }
 
     @Get('reports')
+    @UseGuards(StaffGuard)
     async getReports(@Query('status') status?: string) {
         return this.communityService.getReports(status);
     }
 
     @Post('reports/:id/action')
+    @UseGuards(StaffGuard)
     async takeReportAction(
+        @Request() req,
         @Param('id') id: string,
         @Body() body: { action: string; reviewer?: string; notes?: string }
     ) {
-        return this.communityService.takeReportAction(id, body.action, body.reviewer, body.notes);
+        return this.communityService.takeReportAction(id, body.action, req.user.email || req.user.id, body.notes);
     }
 
     @Patch('reports/:id')
+    @UseGuards(StaffGuard)
     async patchReport(
+        @Request() req,
         @Param('id') id: string,
         @Body() body: { action?: string; status?: string; reviewer?: string; notes?: string }
     ) {
         const action = body.action || body.status || 'RESOLVE';
-        return this.communityService.takeReportAction(id, action, body.reviewer, body.notes);
+        return this.communityService.takeReportAction(id, action, req.user.email || req.user.id, body.notes);
     }
 
     @Delete('reports/:id')
+    @UseGuards(StaffGuard)
     async deleteReport(@Param('id') id: string) {
         return this.communityService.deleteReport(id);
     }
 
     @Post('block')
-    async blockUser(@Body() body: any) {
-        return this.communityService.blockUser(body?.userId, body?.blockedUserId, {
-            userEmail: body?.userEmail,
+    async blockUser(@Request() req, @Body() body: any) {
+        return this.communityService.blockUser(req.user.id, body?.blockedUserId, {
+            userEmail: req.user.email,
             blockedUserEmail: body?.blockedUserEmail,
         });
     }
 
     @Post('unblock')
-    async unblockUser(@Body() body: any) {
-        return this.communityService.unblockUser(body?.userId, body?.blockedUserId, {
-            userEmail: body?.userEmail,
+    async unblockUser(@Request() req, @Body() body: any) {
+        return this.communityService.unblockUser(req.user.id, body?.blockedUserId, {
+            userEmail: req.user.email,
             blockedUserEmail: body?.blockedUserEmail,
         });
     }
 
     @Get('block-status')
     async getBlockStatus(
-        @Query('userId') userId?: string,
-        @Query('userEmail') userEmail?: string,
+        @Request() req: any,
         @Query('peerId') peerId?: string,
         @Query('peerEmail') peerEmail?: string,
-        @Request() req?: any,
     ) {
-        let resolvedEmail = userEmail;
-        try {
-            if (req?.headers?.authorization && !resolvedEmail) {
-                const token = req.headers.authorization.split(' ')[1];
-                const decoded = this.jwtService.decode(token) as any;
-                if (decoded?.email) resolvedEmail = decoded.email;
-            }
-        } catch (_) {}
         const status = await this.communityService.getBlockStatusBetween(
-            [userId, resolvedEmail],
+            [req.user.id, req.user.email],
             [peerId, peerEmail],
         );
         return {
@@ -1350,12 +1285,13 @@ export class CommunityController {
         };
     }
 
-    @Get('blocked/:userId')
+    @Get(['blocked', 'blocked/:userId'])
     async getBlockedUsers(
-        @Param('userId') userId: string,
-        @Query('email') email?: string,
+        @Request() req,
+        @Param('userId') requestedUserId?: string,
     ) {
-        return this.communityService.getBlockedUsers(userId, email);
+        await this.communityService.assertRequestedUserMatchesCaller(req.user, requestedUserId);
+        return this.communityService.getBlockedUsers(req.user.id, req.user.email);
     }
 }
 

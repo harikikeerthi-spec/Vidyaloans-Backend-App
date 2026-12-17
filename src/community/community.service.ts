@@ -1367,6 +1367,22 @@ Analyze the post. Respond ONLY with a JSON object in the following format:
     const p0 = parts[0] || '';
     const p1 = parts[1] || '';
 
+    if (p0 && p1 && userKeys.length > 0) {
+      const callerAliases = await this.expandUserIdentifiers([userId, userEmail]);
+      userKeys.forEach(k => {
+        const cleanK = k.toLowerCase().trim();
+        if (cleanK) callerAliases.add(cleanK);
+        const normK = this.normalizeUserKey(cleanK);
+        if (normK) callerAliases.add(normK);
+      });
+      const isParticipant = Array.from(callerAliases).some(
+        k => this.isSameUser(p0, k) || this.isSameUser(p1, k),
+      );
+      if (!isParticipant) {
+        throw new ForbiddenException('You do not have access to this conversation');
+      }
+    }
+
     const peerCandidates: string[] = [peerId, peerEmail].filter((k): k is string => Boolean(k && k.trim().length > 0));
     if (peerCandidates.length === 0 && p0 && p1 && userKeys.length > 0) {
       const p0IsMe = userKeys.some(k => this.isSameUser(p0, k));
@@ -2791,6 +2807,37 @@ Analyze the post. Respond ONLY with a JSON object in the following format:
     } catch (_) {}
 
     return { success: true, message: 'User unblocked successfully' };
+  }
+
+  async assertRequestedUserMatchesCaller(
+    caller: { id?: string; email?: string } | undefined,
+    requestedUserId?: string,
+  ): Promise<void> {
+    const cleanRequested =
+      typeof requestedUserId === 'string' ? requestedUserId.trim().toLowerCase() : '';
+    if (!cleanRequested || cleanRequested === 'me' || cleanRequested === 'self') {
+      return;
+    }
+
+    const callerAliases = await this.expandUserIdentifiers([caller?.id, caller?.email]);
+    for (const raw of [caller?.id, caller?.email]) {
+      if (raw && typeof raw === 'string') {
+        const lower = raw.toLowerCase().trim();
+        if (lower) callerAliases.add(lower);
+        const norm = this.normalizeUserKey(lower);
+        if (norm) callerAliases.add(norm);
+      }
+    }
+
+    const normRequested = this.normalizeUserKey(cleanRequested);
+    if (
+      callerAliases.has(cleanRequested) ||
+      (normRequested && callerAliases.has(normRequested))
+    ) {
+      return;
+    }
+
+    throw new ForbiddenException('You can only access your own blocked users list');
   }
 
   async getBlockedUsers(userId: string, userEmail?: string): Promise<string[]> {

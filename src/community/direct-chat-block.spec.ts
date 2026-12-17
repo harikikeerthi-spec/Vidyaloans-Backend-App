@@ -13,8 +13,9 @@ describe('CommunityController WhatsApp-Style Direct Chat Block', () => {
   const blockedRows: Array<{ id: string; userId: string; blockedUserId: string }> = [];
   const directMessages: any[] = [];
   const usersTable = [
-    { id: 'user-a', email: 'alice@example.com', phone: '9000000001' },
-    { id: 'user-b', email: 'bob@example.com', phone: '9000000002' },
+    { id: 'user-a', email: 'alice@example.com', phone: '9000000001', role: 'student' },
+    { id: 'user-b', email: 'bob@example.com', phone: '9000000002', role: 'student' },
+    { id: 'user-e', email: 'eve@example.com', phone: '9000000003', role: 'student' },
   ];
 
   const makeQueryChain = (table: string) => {
@@ -99,8 +100,24 @@ describe('CommunityController WhatsApp-Style Direct Chat Block', () => {
         CommunityService,
         { provide: SupabaseService, useValue: mockSupabase },
         { provide: OpenRouterService, useValue: {} },
-        { provide: JwtService, useValue: { verifyAsync: jest.fn(), decode: jest.fn() } },
-        { provide: UsersService, useValue: {} },
+        {
+          provide: JwtService,
+          useValue: {
+            verifyAsync: jest.fn(async (token: string) => {
+              if (token === 'token-alice') return { email: 'alice@example.com' };
+              if (token === 'token-bob') return { email: 'bob@example.com' };
+              if (token === 'token-eve') return { email: 'eve@example.com' };
+              throw new Error('Invalid token');
+            }),
+            decode: jest.fn(),
+          },
+        },
+        {
+          provide: UsersService,
+          useValue: {
+            findOne: jest.fn(async (email: string) => usersTable.find((u) => u.email === email) || null),
+          },
+        },
       ],
     }).compile();
 
@@ -122,23 +139,21 @@ describe('CommunityController WhatsApp-Style Direct Chat Block', () => {
   });
 
   it('blocks direct messaging in both directions until unblocked (WhatsApp-style)', async () => {
-    // 1. User A blocks User B by email while User A uses userId
+    // 1. User A blocks User B (blocker derived from User A token)
     await request(app.getHttpServer())
       .post('/api/community/block')
+      .set('Authorization', 'Bearer token-alice')
       .send({
-        userId: 'user-a',
-        userEmail: 'alice@example.com',
         blockedUserId: 'bob@example.com',
         blockedUserEmail: 'bob@example.com',
       })
       .expect(201);
 
-    // 2. Blocked user (User B) cannot send message to User A (even targeting userId or email)
+    // 2. Blocked user (User B) cannot send message to User A (sender derived from User B token)
     const blockedResB = await request(app.getHttpServer())
       .post('/api/community/direct-chats/send')
+      .set('Authorization', 'Bearer token-bob')
       .send({
-        senderId: 'user-b',
-        senderEmail: 'bob@example.com',
         senderName: 'Bob',
         peerId: 'user-a',
         peerEmail: 'alice@example.com',
@@ -152,9 +167,8 @@ describe('CommunityController WhatsApp-Style Direct Chat Block', () => {
     // 3. Blocker (User A) also cannot send message while User B is blocked
     const blockedResA = await request(app.getHttpServer())
       .post('/api/community/direct-chats/send')
+      .set('Authorization', 'Bearer token-alice')
       .send({
-        senderId: 'user-a',
-        senderEmail: 'alice@example.com',
         senderName: 'Alice',
         peerId: 'user-b',
         peerEmail: 'bob@example.com',
@@ -165,29 +179,35 @@ describe('CommunityController WhatsApp-Style Direct Chat Block', () => {
     expect(blockedResA.body.code).toBe('YOU_BLOCKED_USER');
     expect(directMessages.length).toBe(0);
 
-    // 4. Both users see accurate block status in messages endpoint and block-status endpoint
+    // 4. Both users see accurate block status; unrelated user Eve is rejected (403)
     const statusForA = await request(app.getHttpServer())
       .get('/api/community/direct-chats/conv_alice_example_com__bob_example_com/messages')
-      .query({ userId: 'user-a', email: 'alice@example.com', peerId: 'user-b', peerEmail: 'bob@example.com' })
+      .set('Authorization', 'Bearer token-alice')
+      .query({ peerId: 'user-b', peerEmail: 'bob@example.com' })
       .expect(200);
     expect(statusForA.body.blockedByMe).toBe(true);
     expect(statusForA.body.blockedByPeer).toBe(false);
     expect(statusForA.body.isBlocked).toBe(true);
 
+    await request(app.getHttpServer())
+      .get('/api/community/direct-chats/conv_alice_example_com__bob_example_com/messages')
+      .set('Authorization', 'Bearer token-eve')
+      .expect(403);
+
     const statusForB = await request(app.getHttpServer())
       .get('/api/community/block-status')
-      .query({ userId: 'user-b', userEmail: 'bob@example.com', peerId: 'user-a', peerEmail: 'alice@example.com' })
+      .set('Authorization', 'Bearer token-bob')
+      .query({ peerId: 'user-a', peerEmail: 'alice@example.com' })
       .expect(200);
     expect(statusForB.body.blockedByMe).toBe(false);
     expect(statusForB.body.blockedByPeer).toBe(true);
     expect(statusForB.body.isBlocked).toBe(true);
 
-    // 5. User A unblocks User B
+    // 5. User A unblocks User B (identity derived from User A token)
     await request(app.getHttpServer())
       .post('/api/community/unblock')
+      .set('Authorization', 'Bearer token-alice')
       .send({
-        userId: 'user-a',
-        userEmail: 'alice@example.com',
         blockedUserId: 'user-b',
         blockedUserEmail: 'bob@example.com',
       })
@@ -196,9 +216,8 @@ describe('CommunityController WhatsApp-Style Direct Chat Block', () => {
     // 6. Both User B -> A and User A -> B can message again
     await request(app.getHttpServer())
       .post('/api/community/direct-chats/send')
+      .set('Authorization', 'Bearer token-bob')
       .send({
-        senderId: 'user-b',
-        senderEmail: 'bob@example.com',
         senderName: 'Bob',
         peerId: 'user-a',
         peerEmail: 'alice@example.com',
@@ -208,9 +227,8 @@ describe('CommunityController WhatsApp-Style Direct Chat Block', () => {
 
     await request(app.getHttpServer())
       .post('/api/community/direct-chats/send')
+      .set('Authorization', 'Bearer token-alice')
       .send({
-        senderId: 'user-a',
-        senderEmail: 'alice@example.com',
         senderName: 'Alice',
         peerId: 'user-b',
         peerEmail: 'bob@example.com',
