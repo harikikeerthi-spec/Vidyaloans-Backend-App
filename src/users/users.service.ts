@@ -6,6 +6,10 @@ import { EventEmitter2 } from '@nestjs/event-emitter';
 
 @Injectable()
 export class UsersService {
+  private static readonly REVIEWER_CACHE_TTL_MS = 10 * 60 * 1000;
+  private reviewerEnsureCache: { user: any; verifiedAt: number } | null = null;
+  private lastStudentSeqByPrefix = new Map<string, number>();
+
   private get db() {
     return this.supabase.getClient();
   }
@@ -92,139 +96,187 @@ export class UsersService {
     return data;
   }
 
+  private async ensureReviewerSampleApplication(userId: string) {
+    const { data: existingApps } = await this.db.from('LoanApplication').select('id').eq('userId', userId);
+    if (existingApps && existingApps.length > 0) {
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const submittedIso = new Date(Date.now() - 3 * 86400000).toISOString();
+    const appId = randomUUID();
+    const appNumber = `APP-${Date.now().toString().slice(-6)}`;
+
+    const { error: appInsertError } = await this.db.from('LoanApplication').insert({
+      id: appId,
+      applicationNumber: appNumber,
+      userId,
+      bank: 'Avanse Financial Services',
+      loanType: 'Unsecured Education Loan',
+      amount: 3500000,
+      tenure: 120,
+      purpose: 'Higher Education Tuition and Living Expenses',
+      firstName: 'Google',
+      lastName: 'Reviewer',
+      email: 'reviewer@vidyaloans.in',
+      phone: '+919876543210',
+      dateOfBirth: '1998-05-15',
+      gender: 'Male',
+      nationality: 'Indian',
+      address: '42 Knowledge Park',
+      city: 'Hyderabad',
+      state: 'Telangana',
+      pincode: '500081',
+      country: 'United States',
+      employmentType: 'Salaried',
+      universityName: 'Rochester Institute of Technology (RIT)',
+      courseName: 'MS in Computer Science',
+      courseDuration: 24,
+      admissionStatus: 'Admitted',
+      hasCoApplicant: true,
+      coApplicantName: 'Ramesh Sharma',
+      coApplicantRelation: 'Father',
+      coApplicantPhone: '+919876543211',
+      coApplicantIncome: 1200000,
+      status: 'in_review',
+      stage: 'document_verification',
+      progress: 45,
+      submittedAt: submittedIso,
+      updatedAt: nowIso,
+    });
+
+    if (appInsertError) {
+      console.warn('[UsersService.ensureReviewerProfileAndData] Full LoanApplication insert failed, retrying minimal insert:', appInsertError);
+      const { error: minimalError } = await this.db.from('LoanApplication').insert({
+        id: appId,
+        applicationNumber: appNumber,
+        userId,
+        bank: 'Avanse Financial Services',
+        loanType: 'Unsecured Education Loan',
+        amount: 3500000,
+        tenure: 120,
+        purpose: 'Higher Education Tuition and Living Expenses',
+        firstName: 'Google',
+        lastName: 'Reviewer',
+        email: 'reviewer@vidyaloans.in',
+        phone: '+919876543210',
+        country: 'United States',
+        universityName: 'Rochester Institute of Technology (RIT)',
+        courseName: 'MS in Computer Science',
+        status: 'in_review',
+        stage: 'document_verification',
+        progress: 45,
+        submittedAt: submittedIso,
+        updatedAt: nowIso,
+      });
+      if (minimalError) {
+        console.error('[UsersService.ensureReviewerProfileAndData] Minimal LoanApplication insert also failed:', minimalError);
+      }
+    }
+  }
+
   async ensureReviewerProfileAndData(email: string) {
-    if (email.toLowerCase().trim() !== 'reviewer@vidyaloans.in') return;
+    if (email.toLowerCase().trim() !== 'reviewer@vidyaloans.in') return null;
+
+    const now = Date.now();
+    if (
+      this.reviewerEnsureCache &&
+      now - this.reviewerEnsureCache.verifiedAt < UsersService.REVIEWER_CACHE_TTL_MS
+    ) {
+      return this.reviewerEnsureCache.user;
+    }
 
     try {
-      const existing = await this.findOne(email);
-      let userId: string;
+      let existing = await this.findOne(email);
 
       if (!existing) {
-        const created = await this.create({
+        existing = await this.create({
           email: 'reviewer@vidyaloans.in',
           firstName: 'Google',
           lastName: 'Reviewer',
           phoneNumber: '9876543210',
           role: 'user',
         });
-        userId = created.id;
-      } else {
-        userId = existing.id;
+      }
+      const userId = existing.id;
+
+      const needsCoreUpdate =
+        existing.firstName !== 'Google' ||
+        existing.lastName !== 'Reviewer' ||
+        existing.phoneNumber !== '9876543210' ||
+        !existing.dateOfBirth;
+
+      const needsProfileUpdate =
+        existing.goal !== 'Master of Science in Computer Science' ||
+        existing.studyDestination !== 'United States' ||
+        existing.targetUniversity !== 'Rochester Institute of Technology (RIT)';
+
+      const parallelOps: Array<Promise<any>> = [];
+
+      if (needsCoreUpdate) {
+        parallelOps.push(
+          Promise.resolve(
+            this.db
+              .from('User')
+              .update({
+                firstName: 'Google',
+                lastName: 'Reviewer',
+                phoneNumber: '9876543210',
+                mobile: '9876543210',
+                dateOfBirth: '1998-05-15',
+                updatedAt: new Date().toISOString(),
+              })
+              .eq('id', userId),
+          ).then(({ error }) => {
+            if (error) {
+              console.warn('[UsersService.ensureReviewerProfileAndData] Core user update warning:', error);
+            }
+          }),
+        );
       }
 
-      // Ensure core profile details are complete first (avoids PGRST204 from optional columns)
-      const { error: coreUpdateError } = await this.db
-        .from('User')
-        .update({
-          firstName: 'Google',
-          lastName: 'Reviewer',
-          phoneNumber: '9876543210',
-          mobile: '9876543210',
-          dateOfBirth: '1998-05-15',
-          updatedAt: new Date().toISOString(),
-        })
-        .eq('id', userId);
-      if (coreUpdateError) {
-        console.warn('[UsersService.ensureReviewerProfileAndData] Core user update warning:', coreUpdateError);
+      if (needsProfileUpdate) {
+        parallelOps.push(
+          Promise.resolve(
+            this.db
+              .from('User')
+              .update({
+                goal: 'Master of Science in Computer Science',
+                studyDestination: 'United States',
+                targetUniversity: 'Rochester Institute of Technology (RIT)',
+                courseName: 'MS in Computer Science',
+                intakeSeason: 'Fall 2026',
+                bachelorsDegree: 'B.Tech in Computer Science',
+                gpa: 3.8,
+                workExp: 2,
+                entranceTest: 'GRE',
+                entranceScore: '320',
+              })
+              .eq('id', userId),
+          ).then(({ error }) => {
+            if (error) {
+              console.warn('[UsersService.ensureReviewerProfileAndData] Optional profile update warning:', error);
+            }
+          }),
+        );
       }
 
-      // Best-effort enrichment of optional academic/profile fields
-      const { error: profileUpdateError } = await this.db
-        .from('User')
-        .update({
-          goal: 'Master of Science in Computer Science',
-          studyDestination: 'United States',
-          targetUniversity: 'Rochester Institute of Technology (RIT)',
-          courseName: 'MS in Computer Science',
-          intakeSeason: 'Fall 2026',
-          bachelorsDegree: 'B.Tech in Computer Science',
-          gpa: 3.8,
-          workExp: 2,
-          entranceTest: 'GRE',
-          entranceScore: '320',
-        })
-        .eq('id', userId);
-      if (profileUpdateError) {
-        console.warn('[UsersService.ensureReviewerProfileAndData] Optional profile update warning:', profileUpdateError);
-      }
+      parallelOps.push(this.ensureReviewerSampleApplication(userId));
+      await Promise.all(parallelOps);
 
-      // Check if sample loan application exists
-      const { data: existingApps } = await this.db.from('LoanApplication').select('id').eq('userId', userId);
-      if (!existingApps || existingApps.length === 0) {
-        const nowIso = new Date().toISOString();
-        const submittedIso = new Date(Date.now() - 3 * 86400000).toISOString();
-        const appId = randomUUID();
-        const appNumber = `APP-${Date.now().toString().slice(-6)}`;
-
-        const { error: appInsertError } = await this.db.from('LoanApplication').insert({
-          id: appId,
-          applicationNumber: appNumber,
-          userId,
-          bank: 'Avanse Financial Services',
-          loanType: 'Unsecured Education Loan',
-          amount: 3500000,
-          tenure: 120,
-          purpose: 'Higher Education Tuition and Living Expenses',
-          firstName: 'Google',
-          lastName: 'Reviewer',
-          email: 'reviewer@vidyaloans.in',
-          phone: '+919876543210',
-          dateOfBirth: '1998-05-15',
-          gender: 'Male',
-          nationality: 'Indian',
-          address: '42 Knowledge Park',
-          city: 'Hyderabad',
-          state: 'Telangana',
-          pincode: '500081',
-          country: 'United States',
-          employmentType: 'Salaried',
-          universityName: 'Rochester Institute of Technology (RIT)',
-          courseName: 'MS in Computer Science',
-          courseDuration: 24,
-          admissionStatus: 'Admitted',
-          hasCoApplicant: true,
-          coApplicantName: 'Ramesh Sharma',
-          coApplicantRelation: 'Father',
-          coApplicantPhone: '+919876543211',
-          coApplicantIncome: 1200000,
-          status: 'in_review',
-          stage: 'document_verification',
-          progress: 45,
-          submittedAt: submittedIso,
-          updatedAt: nowIso,
-        });
-
-        if (appInsertError) {
-          console.warn('[UsersService.ensureReviewerProfileAndData] Full LoanApplication insert failed, retrying minimal insert:', appInsertError);
-          const { error: minimalError } = await this.db.from('LoanApplication').insert({
-            id: appId,
-            applicationNumber: appNumber,
-            userId,
-            bank: 'Avanse Financial Services',
-            loanType: 'Unsecured Education Loan',
-            amount: 3500000,
-            tenure: 120,
-            purpose: 'Higher Education Tuition and Living Expenses',
-            firstName: 'Google',
-            lastName: 'Reviewer',
-            email: 'reviewer@vidyaloans.in',
-            phone: '+919876543210',
-            country: 'United States',
-            universityName: 'Rochester Institute of Technology (RIT)',
-            courseName: 'MS in Computer Science',
-            status: 'in_review',
-            stage: 'document_verification',
-            progress: 45,
-            submittedAt: submittedIso,
-            updatedAt: nowIso,
-          });
-          if (minimalError) {
-            console.error('[UsersService.ensureReviewerProfileAndData] Minimal LoanApplication insert also failed:', minimalError);
-          }
-        }
-      }
+      const resolvedUser = {
+        ...existing,
+        firstName: 'Google',
+        lastName: 'Reviewer',
+        phoneNumber: '9876543210',
+        mobile: '9876543210',
+        dateOfBirth: existing.dateOfBirth || '1998-05-15',
+      };
+      this.reviewerEnsureCache = { user: resolvedUser, verifiedAt: Date.now() };
+      return resolvedUser;
     } catch (err) {
       console.error('[UsersService.ensureReviewerProfileAndData] Error:', err);
+      return null;
     }
   }
 
@@ -305,12 +357,20 @@ export class UsersService {
     const year = new Date().getFullYear();
     const prefix = `VL-STU-${year}-`;
 
+    const cachedSeq = this.lastStudentSeqByPrefix.get(prefix);
+    if (cachedSeq !== undefined) {
+      const nextSeq = cachedSeq + 1;
+      this.lastStudentSeqByPrefix.set(prefix, nextSeq);
+      return `${prefix}${String(nextSeq).padStart(5, '0')}`;
+    }
+
     try {
-      // Fetch all student IDs for this year
-      const { data: allIds, error } = await this.db
+      const { data: topRows, error } = await this.db
         .from('User')
         .select('id')
-        .like('id', `${prefix}%`);
+        .like('id', `${prefix}%`)
+        .order('id', { ascending: false })
+        .limit(1);
 
       if (error) {
         console.error('[UsersService] Error fetching student IDs:', error);
@@ -318,25 +378,19 @@ export class UsersService {
 
       let nextSeq = 1;
 
-      if (allIds && allIds.length > 0) {
-        // Extract numeric suffixes and find the maximum
-        const numericIds = allIds
-          .map(u => {
-            const suffix = u.id.substring(prefix.length);
-            const num = parseInt(suffix, 10);
-            return isNaN(num) ? 0 : num;
-          })
-          .filter(n => n > 0);
-
-        if (numericIds.length > 0) {
-          nextSeq = Math.max(...numericIds) + 1;
+      if (topRows && topRows.length > 0 && topRows[0]?.id) {
+        const suffix = String(topRows[0].id).substring(prefix.length);
+        const parsed = parseInt(suffix, 10);
+        if (!isNaN(parsed) && parsed > 0) {
+          nextSeq = parsed + 1;
         }
       }
 
+      this.lastStudentSeqByPrefix.set(prefix, nextSeq);
       return `${prefix}${String(nextSeq).padStart(5, '0')}`;
     } catch (err) {
       console.error('[UsersService] Failed to generate sequential student ID, falling back to random:', err);
-      const seq = String(Math.floor(Math.random() * 100_000)).padStart(5, '0');
+      const seq = String(randomInt(1, 100_000)).padStart(5, '0');
       return `${prefix}${seq}`;
     }
   }
@@ -460,6 +514,15 @@ export class UsersService {
     throw new Error('Unable to generate a unique user ID');
   }
 
+  private generateReferralCode(): string {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let code = 'VL-';
+    for (let i = 0; i < 6; i++) {
+      code += chars.charAt(randomInt(0, chars.length));
+    }
+    return code;
+  }
+
   async create(data: {
     email: string;
     firstName?: string;
@@ -473,63 +536,61 @@ export class UsersService {
     const dobDate = this.parseDate(data.dateOfBirth);
     const now = new Date();
     const registeredAtIndia = this.convertToIndiaTime(now);
-    const id = await this.createUniqueUserId(data.role, data.email);
 
-    // Generate staff ID if role is 'staff'
-    let staffId: string | null = null;
-    if (data.role === 'staff') {
-      staffId = await this.generateSequentialStaffId();
-      console.log(`[UsersService.create] Generated staff ID: ${staffId} for email: ${data.email}`);
-    }
+    const effectiveRole = data.role || 'user';
+    const staffIdPromise =
+      effectiveRole === 'staff' ? this.generateSequentialStaffId() : Promise.resolve(null);
 
-    // Build the insert payload — only include staffId for staff users to avoid
-    // PGRST204 ("staffId column not found in schema cache") for regular users
-    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    let referralCode = '';
-    let exists = true;
-    while (exists) {
-      let code = 'VL-';
-      for (let i = 0; i < 6; i++) {
-        code += chars.charAt(Math.floor(Math.random() * chars.length));
+    let lastError: any = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const [id, staffId] = await Promise.all([
+        this.createUniqueUserId(data.role, data.email),
+        staffIdPromise,
+      ]);
+      const referralCode = this.generateReferralCode();
+
+      const insertPayload: any = {
+        id,
+        email: data.email,
+        firstName: data.firstName || null,
+        lastName: data.lastName || null,
+        phoneNumber: data.phoneNumber || null,
+        dateOfBirth: dobDate,
+        mobile: data.mobile || '',
+        password: data.password || '',
+        role: effectiveRole,
+        registeredAtIndia: registeredAtIndia,
+        referralCode,
+      };
+
+      if (effectiveRole === 'staff' && staffId) {
+        insertPayload.staffId = staffId;
       }
-      const { data: existing } = await this.db.from('User').select('id').eq('referralCode', code).single();
-      if (!existing) {
-        referralCode = code;
-        exists = false;
+
+      const { data: user, error } = await this.db
+        .from('User')
+        .insert(insertPayload)
+        .select()
+        .single();
+
+      if (!error) {
+        console.log('User created in DB:', { user, keys: Object.keys(user || {}), hasId: !!user?.id, staffId: user?.staffId });
+        return user;
       }
-    }
 
-    const insertPayload: any = {
-      id,
-      email: data.email,
-      firstName: data.firstName || null,
-      lastName: data.lastName || null,
-      phoneNumber: data.phoneNumber || null,
-      dateOfBirth: dobDate,
-      mobile: data.mobile || '',
-      password: data.password || '',
-      role: data.role || 'user',
-      registeredAtIndia: registeredAtIndia,
-      referralCode,
-    };
+      lastError = error;
+      if (error.code === '23505') {
+        const yearPrefix = `VL-STU-${new Date().getFullYear()}-`;
+        this.lastStudentSeqByPrefix.delete(yearPrefix);
+        continue;
+      }
 
-    if (data.role === 'staff' && staffId) {
-      insertPayload.staffId = staffId;
-    }
-
-    const { data: user, error } = await this.db
-      .from('User')
-      .insert(insertPayload)
-      .select()
-      .single();
-
-    if (error) {
       console.error('Supabase insert error:', error);
       throw error;
     }
-    
-    console.log('User created in DB:', { user, keys: Object.keys(user || {}), hasId: !!user?.id, staffId: user?.staffId });
-    return user;
+
+    console.error('Supabase insert error after retries:', lastError);
+    throw lastError;
   }
 
   async findAll(limit?: number, offset?: number, search?: string, role?: string) {
@@ -810,15 +871,18 @@ export class UsersService {
   }
 
   async updateRefreshToken(email: string, refreshToken: string | null) {
-    const { data, error } = await this.db
+    const { error } = await this.db
       .from('User')
       .update({ refreshToken })
-      .eq('email', email)
-      .select()
-      .single();
+      .eq('email', email);
 
     if (error) throw error;
-    return data;
+    if (
+      this.reviewerEnsureCache &&
+      email.toLowerCase().trim() === 'reviewer@vidyaloans.in'
+    ) {
+      this.reviewerEnsureCache.user.refreshToken = refreshToken;
+    }
   }
 
   async updateUserRole(email: string, role: 'admin' | 'user' | 'staff' | 'super_admin' | 'agent' | 'bank' | 'student') {

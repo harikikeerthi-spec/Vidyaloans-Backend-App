@@ -10,6 +10,7 @@ import { AuthController } from './auth.controller';
 import { UsersService } from '../users/users.service';
 import { ReferralService } from '../referral/referral.service';
 import { FirebaseAuthService } from './firebase-auth.service';
+import { SupabaseService } from '../supabase/supabase.service';
 
 describe('Email OTP fixes', () => {
   const originalEnv = { ...process.env };
@@ -381,5 +382,101 @@ describe('AuthController OTP rate limiting, lockout & anti-enumeration', () => {
 
     expect(okRes.body.success).toBe(true);
     expect(okRes.body.access_token).toBe('jwt-token');
+  });
+
+  it('UsersService.create uses top-1 studentId lookup + cached sequence and skips referralCode pre-scan', async () => {
+    const queryLog: string[] = [];
+    let limitCalledWith: number | null = null;
+    const mockDb: any = {
+      from: (table: string) => {
+        const chain: any = {
+          _cols: '',
+          select: jest.fn((cols: string) => {
+            chain._cols = cols;
+            queryLog.push(`select:${table}:${cols}`);
+            return chain;
+          }),
+          like: jest.fn(() => chain),
+          order: jest.fn(() => chain),
+          limit: jest.fn((n: number) => {
+            limitCalledWith = n;
+            return Promise.resolve({
+              data: [{ id: `VL-STU-${new Date().getFullYear()}-00024` }],
+              error: null,
+            });
+          }),
+          eq: jest.fn(() => chain),
+          insert: jest.fn((payload: any) => {
+            queryLog.push(`insert:${table}:${payload.id}`);
+            return {
+              select: () => ({
+                single: () => Promise.resolve({ data: { ...payload }, error: null }),
+              }),
+            };
+          }),
+        };
+        return chain;
+      },
+    };
+
+    const usersService = new UsersService(
+      { getClient: () => mockDb } as unknown as SupabaseService,
+      { emit: jest.fn() } as any,
+    );
+
+    const year = new Date().getFullYear();
+    const u1 = await usersService.create({ email: 'fast1@example.com' });
+    const u2 = await usersService.create({ email: 'fast2@example.com' });
+
+    expect(u1.id).toBe(`VL-STU-${year}-00025`);
+    expect(u2.id).toBe(`VL-STU-${year}-00026`);
+    expect(limitCalledWith).toBe(1);
+    expect(queryLog.filter((q) => q === 'select:User:id').length).toBe(1);
+  });
+
+  it('UsersService.ensureReviewerProfileAndData caches verified reviewer profile across repeat logins', async () => {
+    let userQueries = 0;
+    const mockDb: any = {
+      from: (table: string) => {
+        const chain: any = {
+          select: jest.fn(() => {
+            if (table === 'User') userQueries++;
+            return chain;
+          }),
+          eq: jest.fn(() => chain),
+          single: jest.fn(() =>
+            Promise.resolve({
+              data: {
+                id: 'VL-STU-2026-00057',
+                email: 'reviewer@vidyaloans.in',
+                firstName: 'Google',
+                lastName: 'Reviewer',
+                phoneNumber: '9876543210',
+                dateOfBirth: '1998-05-15',
+                goal: 'Master of Science in Computer Science',
+                studyDestination: 'United States',
+                targetUniversity: 'Rochester Institute of Technology (RIT)',
+              },
+              error: null,
+            }),
+          ),
+          then: (resolve: any) =>
+            Promise.resolve({ data: [{ id: 'rev-app-1' }], error: null }).then(resolve),
+        };
+        return chain;
+      },
+    };
+
+    const usersService = new UsersService(
+      { getClient: () => mockDb } as unknown as SupabaseService,
+      { emit: jest.fn() } as any,
+    );
+
+    const first = await usersService.ensureReviewerProfileAndData('reviewer@vidyaloans.in');
+    const second = await usersService.ensureReviewerProfileAndData('reviewer@vidyaloans.in');
+
+    expect(first?.id).toBe('VL-STU-2026-00057');
+    expect(second?.id).toBe('VL-STU-2026-00057');
+    expect(userQueries).toBe(1);
   });
 });

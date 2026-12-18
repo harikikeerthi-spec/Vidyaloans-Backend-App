@@ -455,9 +455,12 @@ export class AuthService {
       let user: any = null;
       try {
         if (isReviewer) {
-          await this.usersService.ensureReviewerProfileAndData(cleanEmail);
+          user =
+            (await this.usersService.ensureReviewerProfileAndData(cleanEmail)) ||
+            (await this.usersService.findOne(cleanEmail));
+        } else {
+          user = await this.usersService.findOne(cleanEmail);
         }
-        user = await this.usersService.findOne(cleanEmail);
       } catch (dbErr) {
         console.error('[AuthService.verifyOtpUnified] Database error finding user:', dbErr);
         if (isReviewer) {
